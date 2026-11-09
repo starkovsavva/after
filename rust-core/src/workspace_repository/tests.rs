@@ -21,6 +21,53 @@ fn connection(root: &Path) -> Connection {
 }
 
 #[test]
+fn fractional_json_commit_reload_preserves_exact_values_and_integrity_hash() {
+    let root = tempfile::tempdir().unwrap();
+    let previous = snapshot(root.path()).unwrap();
+    let mut value = previous.value.clone();
+    value["notes"] = json!([{"id":"fractional-note","text":"Fractional timestamps","createdAt":28.765573501586914_f64,
+        "updatedAt":2.076868772506714_f64,"futureMeasure":0.8999999761581421_f64}]);
+    value["futureFloat"] = json!(28.765573501586914_f64);
+    let committed = compare_and_save(root.path(), previous.revision, &value).unwrap();
+    assert_eq!(committed.value["notes"], value["notes"]);
+    assert_eq!(committed.value["futureFloat"], value["futureFloat"]);
+    let loaded = snapshot(root.path()).unwrap();
+    assert_eq!(loaded.revision, committed.revision);
+    assert_eq!(loaded.fingerprint, committed.fingerprint);
+    assert_eq!(loaded.value, committed.value);
+    assert_eq!(read_committed(root.path()).unwrap(), committed.value);
+    let unchanged = compare_and_save(root.path(), loaded.revision, &loaded.value).unwrap();
+    assert_eq!(unchanged.revision, loaded.revision);
+    assert_eq!(unchanged.fingerprint, loaded.fingerprint);
+}
+
+#[test]
+fn preexisting_fractional_payload_keeps_its_recorded_integrity_hash() {
+    let root = tempfile::tempdir().unwrap();
+    let first = snapshot(root.path()).unwrap();
+    // Exact serializer output and SHA-256 produced by the old canonical writer
+    // from this in-memory f64. The fixture does not compute its expected hash
+    // with the JSON parser being tested or bypass integrity validation.
+    let payload = r#"{"contexts":[],"folders":[],"futureFloat":28.765573501586914,"notes":[],"templates":[]}"#;
+    let fingerprint = "9f378d5a5386dcfe0e806af5b005f5ee509cd7bacf9ff9542fc7c3fd78a89bd9";
+    let db = connection(root.path());
+    db.execute("UPDATE workspace_state SET payload=?1,fingerprint=?2 WHERE singleton=1", params![payload, fingerprint]).unwrap();
+    drop(db);
+    let loaded = snapshot(root.path()).unwrap();
+    assert_eq!(loaded.revision, first.revision);
+    assert_eq!(loaded.fingerprint, fingerprint);
+    assert_eq!(loaded.value["futureFloat"].as_f64().unwrap().to_bits(), 28.765573501586914_f64.to_bits());
+    assert_eq!(serde_json::to_string(&loaded.value).unwrap(), payload);
+    assert_eq!(read_committed(root.path()).unwrap(), loaded.value);
+    // A genuine altered checksum still fails closed and keeps the database.
+    let db = connection(root.path());
+    db.execute("UPDATE workspace_state SET fingerprint='incorrect' WHERE singleton=1", []).unwrap();
+    drop(db);
+    assert!(snapshot(root.path()).unwrap_err().to_string().contains("контрольная сумма"));
+    assert!(root.path().join("core.sqlite").is_file());
+}
+
+#[test]
 fn migration_imports_exactly_once_preserves_original_bytes_and_all_forward_fields() {
     let root = tempfile::tempdir().unwrap();
     let data = json!({"notes":[{"id":"n","kind":"task","text":"Original","createdAt":1.0,"updatedAt":1.0,"revision":1,

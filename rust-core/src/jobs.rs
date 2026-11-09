@@ -10,6 +10,8 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::path::Path;
 
+pub(crate) use crate::infrastructure::job_database::{validate_schema_version, SCHEMA_VERSION};
+
 pub fn dispatch(root: &Path, value: &Value) -> Result<Value> {
     if value["command"] == "job-runtime-event" {
         return runtime_event(value);
@@ -174,6 +176,68 @@ fn encode(reply: JobReply) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
+    use std::fs;
+
+    fn call(root: &Path, command: &str, mut fields: Value) -> Value {
+        fields["command"] = json!(command);
+        dispatch(root, &fields).unwrap()
+    }
+    fn enqueue(root: &Path, object: &str, resource: &str) -> Value {
+        call(root, "job-enqueue", json!({"kind":"summarize","objectID":object,"resource":resource,"inputRevision":"v1","config":{"model":"local"}}))["job"].clone()
+    }
+
+    #[test]
+    fn future_queue_schema_rejects_all_entrypoints_without_changing_the_database() {
+        let root = tempfile::tempdir().unwrap();
+        let job = enqueue(root.path(), "running", "cloud");
+        call(root.path(), "job-claim", json!({"jobID":job["id"]}));
+        let path = root.path().join("jobs.sqlite");
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch(
+            "CREATE TABLE future_queue_state(value TEXT NOT NULL); \
+             INSERT INTO future_queue_state VALUES('retain future data');",
+        ).unwrap();
+        connection.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+        drop(connection);
+        let original = fs::read(&path).unwrap();
+        for input in [
+            json!({"command":"job-list"}),
+            json!({"command":"job-get","jobID":job["id"]}),
+            json!({"command":"job-enqueue","kind":"summarize","objectID":"new","config":{}}),
+            json!({"command":"job-claim"}),
+            json!({"command":"job-update","jobID":job["id"],"expectedAttempt":1,"state":"succeeded"}),
+            json!({"command":"job-cancel","jobID":job["id"]}),
+            json!({"command":"job-retry","jobID":job["id"],"confirmPaid":true}),
+            json!({"command":"job-recover"}),
+        ] {
+            let error = dispatch(root.path(), &input).unwrap_err();
+            assert!(error.to_string().contains("более новой версией"), "{input}: {error}");
+            assert_eq!(fs::read(&path).unwrap(), original, "{input} changed a future database");
+        }
+        let connection = Connection::open(&path).unwrap();
+        assert_eq!(connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION + 1);
+        assert_eq!(connection.query_row("SELECT state FROM jobs", [], |row| row.get::<_, String>(0)).unwrap(), "running");
+        assert_eq!(connection.query_row("SELECT value FROM future_queue_state", [], |row| row.get::<_, String>(0)).unwrap(), "retain future data");
+    }
+
+    #[test]
+    fn negative_queue_schema_does_not_run_legacy_migrations_or_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let job = enqueue(root.path(), "running", "cloud");
+        call(root.path(), "job-claim", json!({"jobID":job["id"]}));
+        let path = root.path().join("jobs.sqlite");
+        let connection = Connection::open(&path).unwrap();
+        connection.pragma_update(None, "user_version", -1).unwrap();
+        drop(connection);
+        let original = fs::read(&path).unwrap();
+        for command in ["job-list", "job-enqueue", "job-recover"] {
+            let error = dispatch(root.path(), &json!({"command":command,"kind":"summarize","objectID":"new"})).unwrap_err();
+            assert!(error.to_string().contains("Некорректная версия"));
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+    }
+
 
     fn event(root: &Path, state: &mut Value, event: Value) -> Value {
         let response = dispatch(

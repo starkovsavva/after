@@ -290,7 +290,71 @@ struct CoreChecks {
         let qualityCopy = try JSONDecoder().decode(RecordingVideoQuality.self, from: JSONEncoder().encode(RecordingVideoQuality.native))
         expect(qualityCopy == .native && RecordingVideoQuality.allCases.allSatisfy { $0.frameRate == 30 }, "quality persists and every preset keeps 30 fps")
         print("PASS: full-display recording profiles, Retina geometry, aspect ratio, audio bitrates and disconnected-display safety")
-        print("11 Swift checks passed")
+        try taskSnapshotCompatibility()
+        print("12 Swift checks passed")
+    }
+
+    private static func taskSnapshotCompatibility() throws {
+        let artifact: [String: Any] = ["id": "artifact-1", "title": "Saved checks", "kind": "checks", "text": "Recorded result"]
+        let material: [String: Any] = ["id": "material-1", "kind": "note", "title": "Frozen source", "noteID": "note-1",
+                                       "segmentIDs": [], "shared": true, "text": "Original frozen text", "noteRevision": 7,
+                                       "sourceFingerprint": "frozen-source", "futureMaterial": ["keep": true]]
+        let supported: [String: Any] = [
+            "task": ["id": "manual:fixture", "title": "Frozen title", "text": "Frozen description", "status": "doing",
+                     "owner": "", "due": "", "project": "", "revision": 2, "futureTask": "keep"],
+            "materials": [material], "contextVersion": "recorded-v1", "generatedAt": 1_700_000_000, "truncated": false,
+            "futureSnapshot": ["unsigned": UInt64.max, "signed": Int64.min, "values": [true, NSNull(), "keep"]]
+        ]
+        func decode(_ snapshot: Any?) throws -> TaskWorkspace {
+            let base = TaskWorkspace(id: "manual:fixture", title: "Current title", text: "Current description", revision: 3,
+                                     materials: [TaskMaterial(kind: "note", title: "Current source", noteID: "note-1")],
+                                     materialCount: 1, historyCount: 1)
+            var object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(base)) as! [String: Any]
+            var event: [String: Any] = ["id": "report-1", "kind": "report", "text": "Saved agent report", "actor": "Codex",
+                                        "createdAt": 1_700_000_000, "artifacts": [artifact]]
+            event["snapshot"] = snapshot
+            object["history"] = [event]
+            return try JSONDecoder().decode(TaskWorkspace.self, from: JSONSerialization.data(withJSONObject: object))
+        }
+        func recordedSnapshot(_ task: TaskWorkspace) throws -> Any? {
+            let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(task)) as! [String: Any]
+            return (object["history"] as? [[String: Any]])?.first?["snapshot"]
+        }
+        func equalJSON(_ first: Any, _ second: Any) throws -> Bool {
+            let firstData = try JSONSerialization.data(withJSONObject: ["value": first], options: [.sortedKeys])
+            let secondData = try JSONSerialization.data(withJSONObject: ["value": second], options: [.sortedKeys])
+            return firstData == secondData
+        }
+        var incomplete = supported
+        incomplete.removeValue(forKey: "generatedAt")
+        var future = supported
+        var futureTask = future["task"] as! [String: Any]; futureTask["status"] = "future-status"; future["task"] = futureTask
+        let unsupported: [Any] = [[String: Any](), incomplete, future, "future recorded format", [true, NSNull(), UInt64.max, Int64.min]]
+        for value in unsupported {
+            let task = try decode(value), event = task.history[0]
+            expect(task.title == "Current title" && task.materials.count == 1 && task.history.count == 1,
+                   "An unsupported historical snapshot must not discard its task, materials or history")
+            expect(event.snapshot == nil && event.hasUnsupportedSnapshot && event.text == "Saved agent report" &&
+                   event.artifacts.first?.text == "Recorded result", "An unsupported snapshot must remain distinct from a valid empty context and preserve its report/artifacts")
+            let restored = try recordedSnapshot(task)
+            expect(restored != nil, "Unsupported recorded JSON must remain in task exports")
+            let sameJSON = try equalJSON(restored!, value)
+            expect(sameJSON, "Unsupported snapshot JSON, including full-width integers, must round-trip")
+        }
+        let valid = try decode(supported), snapshot = valid.history[0].snapshot!
+        expect(!valid.history[0].hasUnsupportedSnapshot && snapshot.task.title == "Frozen title" &&
+               snapshot.materials[0].text == "Original frozen text", "Supported snapshots must render their recorded values, never current task data")
+        let exported = try JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot))
+        let sameExport = try equalJSON(exported, supported)
+        expect(sameExport, "Snapshot export must retain unknown task, material and context fields")
+        let encoded = String(decoding: try JSONEncoder().encode(valid), as: UTF8.self)
+        expect(encoded.contains("18446744073709551615") && encoded.contains("-9223372036854775808"),
+               "Recorded JSON must not round large Rust integers through Double")
+        for value in [nil, NSNull()] as [Any?] {
+            let event = try decode(value).history[0]
+            expect(event.snapshot == nil && !event.hasUnsupportedSnapshot, "Absent and null snapshots mean no recorded snapshot")
+        }
+        print("PASS: event-local unsupported snapshots preserve task/report/artifacts and lossless frozen JSON exports")
     }
 }
 

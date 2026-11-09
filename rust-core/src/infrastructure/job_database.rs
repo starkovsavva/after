@@ -4,6 +4,17 @@ use rusqlite::{params, OpenFlags, TransactionBehavior};
 use serde_json::Value;
 use std::{fs, path::Path, time::Duration};
 
+pub(crate) const SCHEMA_VERSION: i64 = 2;
+
+pub(crate) fn validate_schema_version(version: i64) -> Result<()> {
+    ensure!(version >= 0, "Некорректная версия очереди заданий");
+    ensure!(
+        version <= SCHEMA_VERSION,
+        "Очередь создана более новой версией After. Обновите приложение."
+    );
+    Ok(())
+}
+
 pub(super) fn open(root: &Path) -> Result<crate::platform_fs::GuardedConnection> {
     crate::platform_fs::private_directory(root)?;
     // Resolve system aliases such as macOS /tmp after validating the leaf.
@@ -27,12 +38,9 @@ pub(super) fn open(root: &Path) -> Result<crate::platform_fs::GuardedConnection>
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     connection.busy_timeout(Duration::from_secs(5))?;
-    connection.execute_batch("PRAGMA foreign_keys=ON;")?;
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    ensure!(
-        version <= 2,
-        "Очередь создана более новой версией приложения"
-    );
+    validate_schema_version(version)?;
+    connection.execute_batch("PRAGMA foreign_keys=ON;")?;
     if version < 1 {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute_batch("CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, state TEXT NOT NULL, resource TEXT NOT NULL, object_id TEXT NOT NULL, dedup_key TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL DEFAULT 0, payload TEXT NOT NULL);")?;

@@ -24,6 +24,8 @@ struct MaterialFiltersControl: View {
     let identifier: String
     var canLoadMoreTopics = false
     var onLoadMoreTopics: () -> Void = {}
+    var topicsError: String?
+    var topicsNotice: String?
     @State private var showing = false
     @State private var draft = MaterialFilterSet()
     @State private var fields = Set<Field>()
@@ -157,8 +159,18 @@ struct MaterialFiltersControl: View {
                 TextField(L("Найти тему"), text: $topicQuery).afterSearchField()
                     .accessibilityIdentifier(identifier + ".topic.search")
                 if topicsLoading { ProgressView(L("Загружаю темы…")).controlSize(.small) }
+                if let topicsError {
+                    Text(topicsError).font(AppTypography.caption).foregroundStyle(Ink.warning)
+                        .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier(identifier + ".topic.error")
+                    Button(L("Повторить"), action: onLoadTopics).buttonStyle(AfterSoftButtonStyle()).disabled(topicsLoading)
+                        .accessibilityIdentifier(identifier + ".topic.retry")
+                }
+                if let topicsNotice {
+                    Text(topicsNotice).font(AppTypography.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier(identifier + ".topic.notice")
+                }
                 if filteredTopics.isEmpty {
-                    if !topicsLoading { Text(L("Темы не найдены")).font(AppTypography.caption).foregroundStyle(.secondary) }
+                    if !topicsLoading && topicsError == nil { Text(L("Темы не найдены")).font(AppTypography.caption).foregroundStyle(.secondary) }
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 8) {

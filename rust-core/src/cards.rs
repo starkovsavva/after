@@ -3,6 +3,7 @@
 //! private standalone deck which reuses the existing FSRS review storage.
 mod workspace;
 mod operations;
+mod provenance;
 use anyhow::{bail,ensure,Context,Result};
 use chrono::Utc;
 use serde_json::{json,Value};
@@ -15,6 +16,13 @@ use uuid::Uuid;
 const MAX_FILE:u64=10*1_048_576;
 const MAX_CARDS:usize=10_000;
 const MAX_FIELD:usize=200_000;
+
+pub(crate) fn validate_card_identities(summary:&Value)->Result<()> {
+    workspace::validate_card_identities(summary)
+}
+pub(crate) fn active_cards(summary:&Value)->Result<&[Value]> {
+    workspace::active_cards(summary)
+}
 
 struct Parsed { cards:Vec<Value>,warnings:Vec<String>,skipped:usize }
 fn delimiter(value:&str)->Result<char> {
@@ -206,6 +214,9 @@ pub(crate) fn write_compatible_summary(path:&Path,incoming:&Value)->Result<()> {
     }
     let _lock=crate::storage::meeting_lock(directory)?;
     let previous=workspace::read(path,json!({}))?;
+    if previous.get("cards").is_some() { workspace::validate_card_identities(&previous)?; }
+    let meta=workspace::read(&directory.join("meta.json"),Value::Null).unwrap_or(Value::Null);
+    let provenance=provenance::LegacyContext::load(directory,&meta,&previous);
     let mut compatible=previous.as_object().context("Предыдущий конспект должен содержать объект")?.clone();
     compatible.extend(incoming.as_object().context("Конспект должен содержать объект")?.clone());
     let originals:Vec<_>=previous["cards"].as_array().into_iter().flatten()
@@ -215,16 +226,19 @@ pub(crate) fn write_compatible_summary(path:&Path,incoming:&Value)->Result<()> {
         let fields=card.as_object().context("Карточка должна содержать объект")?;
         let id=fields.get("id").and_then(Value::as_str).context("У карточки нет идентификатора")?;
         let mut retained=originals.iter().find(|original|original["id"].as_str()==Some(id))
-            .and_then(|original|original.as_object()).cloned().unwrap_or_default();
-        // A missing legacy origin must remain missing even when a newer DTO
-        // encodes its decoded `unknown`, or a caller claims a different origin.
+            .map(|original|provenance.project_v1(original)).and_then(|original|original.as_object().cloned())
+            // New generic cards have no trusted creator. Explicit unknown also
+            // prevents new payloads from impersonating a legacy writer shape.
+            .unwrap_or_else(||serde_json::Map::from_iter([("creationOrigin".into(),json!("unknown"))]));
+        // Preserve the original or strictly derived legacy origin. A caller's
+        // decoded `unknown` or claimed origin cannot relabel an existing ID.
         for (key,value) in fields {
             if key!="creationOrigin" { retained.insert(key.clone(),value.clone()); }
         }
         *card=Value::Object(retained);
         Ok(())
     };
-    if let Some(cards)=compatible.get_mut("cards") {
+    if let Some(cards)=compatible.get_mut("cards").filter(|cards|!cards.is_null()) {
         for card in cards.as_array_mut().context("Нет списка карточек")? { retain_card(card)?; }
     }
     if let Some(archived)=compatible.get_mut("archivedCards") {
@@ -233,6 +247,7 @@ pub(crate) fn write_compatible_summary(path:&Path,incoming:&Value)->Result<()> {
         }
     }
     let summary=Value::Object(compatible);
+    if summary.get("cards").is_some() { workspace::validate_card_identities(&summary)?; }
     ensure!(serde_json::to_vec(&summary)?.len()<=8*1_048_576,"Файл конспекта слишком большой");
     crate::storage::atomic_json(path,&summary)
 }
@@ -340,7 +355,7 @@ mod tests {
         assert_eq!(saved["cards"][2]["creationOrigin"],"ai");
         assert_eq!(saved["cards"][3]["creationOrigin"],"manual");
         assert_eq!(saved["cards"][3]["futureCard"],json!({"keep":1}));
-        assert!(saved["cards"][4].get("creationOrigin").is_none());
+        assert_eq!(saved["cards"][4]["creationOrigin"],"unknown");
         assert_eq!(saved["archivedCards"],original["archivedCards"]);
         assert_eq!(crate::storage::regular_json(&directory.join("review-state.json")).unwrap(),reviews);
         // Explicit archived-card roundtrips and moving an ID back to active
@@ -358,7 +373,7 @@ mod tests {
         let root=tempfile::tempdir().unwrap(); let directory=crate::storage::meeting_directory(root.path(),"new-summary").unwrap();
         let path=directory.join("summary.json");
         write_compatible_summary(&path,&json!({"cards":[{"id":"new","front":"Question","creationOrigin":"manual"}]})).unwrap();
-        assert!(crate::storage::regular_json(&path).unwrap()["cards"][0].get("creationOrigin").is_none());
+        assert_eq!(crate::storage::regular_json(&path).unwrap()["cards"][0]["creationOrigin"],"unknown");
     }
     #[test] fn utf8_bom_anki_headers_tags_and_html_preserve_text() {
         let data="\u{feff}#separator:tab\n#html:true\n#columns:Front\tBack\tTags\n<b>срок</b> &amp; date\tdeadline<br>срок\twork english\n";

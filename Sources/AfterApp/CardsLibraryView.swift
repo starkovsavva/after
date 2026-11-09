@@ -36,12 +36,18 @@ struct CardsWorkspaceView: View {
         guard meetingID == nil, let folderID = app.folderSelection else { return workspace.entries }
         return workspace.entries.filter { app.folderID(for: $0.meeting.id) == folderID }
     }
-    private var matching: [LibraryCardEntry] {
-        scopedEntries.filter { entry in
+    private var deckEntries: [LibraryCardEntry] {
+        scopedEntries.filter { deck.isEmpty || $0.meeting.id == deck }
+    }
+    private var filteredEntries: [LibraryCardEntry] {
+        deckEntries.filter { entry in
             filters.includesOrigin(entry.card.creationOrigin) && filters.includesKind(entry.card.kind) &&
-            filtering.matchesCard(meetingID: entry.meeting.id, cardID: entry.card.id, filters: filters) &&
-            (deck.isEmpty || entry.meeting.id == deck) &&
-            (query.isEmpty || (entry.card.front + " " + entry.card.back + " " + entry.card.context + " " + entry.meeting.title).localizedCaseInsensitiveContains(query))
+            filtering.matchesCard(meetingID: entry.meeting.id, cardID: entry.card.id, filters: filters)
+        }
+    }
+    private var matching: [LibraryCardEntry] {
+        filteredEntries.filter { entry in
+            query.isEmpty || (entry.card.front + " " + entry.card.back + " " + entry.card.context + " " + entry.meeting.title).localizedCaseInsensitiveContains(query)
         }
     }
     private var visible: [LibraryCardEntry] { mode == "study" ? matching.filter(\.isDue) : matching }
@@ -160,7 +166,8 @@ struct CardsWorkspaceView: View {
                     MaterialFiltersControl(selection: filtersBinding, target: .cards, topics: filtering.topics, topicsLoading: filtering.topicsLoading,
                                            onLoadTopics: { filtering.loadTopics(store: app) }, identifier: "cards.filters",
                                            canLoadMoreTopics: filtering.canLoadMoreTopics,
-                                           onLoadMoreTopics: { filtering.loadMoreTopics(store: app) })
+                                           onLoadMoreTopics: { filtering.loadMoreTopics(store: app) },
+                                           topicsError: filtering.catalogError, topicsNotice: filtering.catalogNotice)
                     Text(mode == "study" ? LF("{0} к повторению", arguments: [String(describing: (visible.count))]) : LF("Всего: {0}", arguments: [String(describing: (matching.count))])).font(AppTypography.caption).foregroundStyle(.secondary)
                         .accessibilityIdentifier("cards.count")
                         .accessibilityValue(String(visible.count))
@@ -173,6 +180,7 @@ struct CardsWorkspaceView: View {
             }
             if let error = filtering.error {
                 Text(error).font(AppTypography.caption).foregroundStyle(Ink.warning).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("cards.filters.error")
             }
             if let notice = filtering.notice {
                 Text(notice).font(AppTypography.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -241,21 +249,31 @@ struct CardsWorkspaceView: View {
                 if !embedded {
                     Button(L("Импортировать…")) { chooseImport() }.buttonStyle(.plain).font(AppTypography.control).foregroundStyle(.secondary)
                 }
-            } else if filters.activeCount > 0 && matching.isEmpty {
+            } else if deckEntries.isEmpty {
+                Text(L("В этой колоде нет карточек")).font(AppTypography.heading).accessibilityIdentifier("cards.empty.deck")
+                Button(L("Все колоды")) { deck = "" }.buttonStyle(AfterSoftButtonStyle())
+            } else if !filters.topicIDs.isEmpty && filtering.error != nil && filteredEntries.isEmpty {
+                Text(L("Не удалось применить фильтр по теме")).font(AppTypography.heading).accessibilityIdentifier("cards.empty.topic-error")
+                HStack(spacing: 12) {
+                    Button(L("Повторить")) { filtering.loadTopics(store: app) }.buttonStyle(AfterSoftButtonStyle())
+                    Button(L("Убрать фильтр по теме")) { var value = filters; value.topicIDs = []; filtersBinding.wrappedValue = value }
+                        .buttonStyle(AfterSoftButtonStyle()).accessibilityIdentifier("cards.filters.clear-topic")
+                }
+            } else if filteredEntries.isEmpty {
                 Text(L("Нет карточек по выбранным фильтрам")).font(AppTypography.heading)
                     .accessibilityIdentifier("cards.empty.filters")
                 Button(L("Сбросить фильтры")) { filtersBinding.wrappedValue = MaterialFilterSet() }
                     .buttonStyle(AfterSoftButtonStyle()).accessibilityIdentifier("cards.filters.clear-all")
-            } else if !query.isEmpty {
-                Text(L("Ничего не найдено")).font(AppTypography.heading)
-                Button(L("Очистить поиск")) { query = "" }.buttonStyle(AfterSoftButtonStyle())
+            } else if matching.isEmpty {
+                Text(L("Ничего не найдено")).font(AppTypography.heading).accessibilityIdentifier("cards.empty.search")
+                Button(L("Очистить поиск")) { query = "" }.buttonStyle(AfterSoftButtonStyle()).accessibilityIdentifier("cards.search.clear")
             } else if mode == "study" {
-                Text(L("На сегодня всё")).font(AppTypography.heading)
+                Text(L("На сегодня всё")).font(AppTypography.heading).accessibilityIdentifier("cards.empty.due")
                 Text(matching.allSatisfy(\.suspended) ? L("Эти карточки исключены из повторения.") : L("Можно посмотреть все карточки или вернуться позже.")).font(AppTypography.body).foregroundStyle(.secondary)
-                Button(L("Все карточки")) { mode = "all" }.buttonStyle(AfterSoftButtonStyle())
+                Text(LF("Карточек в выборке: {0}", arguments: [String(matching.count)])).font(AppTypography.caption).foregroundStyle(.secondary)
+                Button(L("Показать карточки выборки")) { mode = "all" }.buttonStyle(AfterSoftButtonStyle()).accessibilityIdentifier("cards.empty.show-matching")
             } else {
-                Text(L("В этой колоде нет карточек")).font(AppTypography.heading)
-                Button(L("Все колоды")) { deck = "" }.buttonStyle(AfterSoftButtonStyle())
+                Text(L("Ничего не найдено")).font(AppTypography.heading)
             }
         }.frame(maxWidth: .infinity, minHeight: 180, alignment: .topLeading).padding(.vertical, 30)
     }

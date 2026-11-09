@@ -115,6 +115,72 @@ fn feature_off_and_active_jobs_never_migrate_or_remove_data() {
     assert!(call(root.path(),"kb-snapshot",json!({"noteID":"a"})).is_err());
     assert_eq!(crate::notes::load_note_snapshot(root.path(),"a").unwrap().text,a.text);
 }
+
+#[test]
+fn legacy_unversioned_active_queue_blocks_kb_migration_without_upgrading_jobs() {
+    let root=tempfile::tempdir().unwrap(); setup(root.path()); create(root.path(),"a","Данные");
+    let path=root.path().join("jobs.sqlite");
+    let jobs=Connection::open(&path).unwrap();
+    jobs.execute_batch("CREATE TABLE jobs(id TEXT PRIMARY KEY,state TEXT NOT NULL); INSERT INTO jobs VALUES('legacy','running');").unwrap();
+    drop(jobs);
+    let original=fs::read(&path).unwrap();
+    let error=call(root.path(),"kb-snapshot",json!({"noteID":"a"})).unwrap_err();
+    assert!(error.to_string().contains("Дождитесь завершения фоновых задач"));
+    assert_eq!(fs::read(&path).unwrap(),original);
+    assert!(!root.path().join(MIGRATION_DIR).exists());
+    let core=Connection::open(root.path().join(DATABASE)).unwrap();
+    assert!(!has_extension(&core).unwrap()); drop(core);
+
+    let jobs=Connection::open(&path).unwrap();
+    jobs.execute("UPDATE jobs SET state='succeeded'",[]).unwrap(); drop(jobs);
+    let terminal=fs::read(&path).unwrap();
+    snapshot(root.path(),"a");
+    assert_eq!(fs::read(&path).unwrap(),terminal);
+    let jobs=Connection::open(&path).unwrap();
+    assert_eq!(jobs.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(),0);
+    assert_eq!(jobs.query_row("SELECT state FROM jobs",[],|r|r.get::<_,String>(0)).unwrap(),"succeeded");
+}
+
+#[test]
+fn only_truly_empty_unversioned_queue_can_migrate_without_a_jobs_table() {
+    let root=tempfile::tempdir().unwrap(); setup(root.path()); create(root.path(),"a","Данные");
+    let path=root.path().join("jobs.sqlite");
+    drop(Connection::open(&path).unwrap());
+    snapshot(root.path(),"a");
+    let jobs=Connection::open(&path).unwrap();
+    assert_eq!(jobs.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(),0);
+    assert_eq!(jobs.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name='jobs'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+
+    for schema in ["CREATE TABLE unexpected(value TEXT)","CREATE TABLE jobs(id TEXT PRIMARY KEY)","CREATE VIEW jobs AS SELECT 'running' AS state"] {
+        let root=tempfile::tempdir().unwrap(); setup(root.path()); create(root.path(),"a","Данные");
+        let path=root.path().join("jobs.sqlite");
+        let jobs=Connection::open(&path).unwrap(); jobs.execute_batch(schema).unwrap(); drop(jobs);
+        let original=fs::read(&path).unwrap();
+        assert!(call(root.path(),"kb-snapshot",json!({"noteID":"a"})).is_err());
+        assert_eq!(fs::read(&path).unwrap(),original);
+        let core=Connection::open(root.path().join(DATABASE)).unwrap();
+        assert!(!has_extension(&core).unwrap());
+    }
+}
+
+#[test]
+fn unsupported_queue_version_blocks_kb_migration_without_touching_queue() {
+    for version in [-1,crate::jobs::SCHEMA_VERSION+1] {
+        let root=tempfile::tempdir().unwrap(); setup(root.path()); create(root.path(),"a","Данные");
+        let path=root.path().join("jobs.sqlite");
+        let jobs=Connection::open(&path).unwrap();
+        jobs.execute_batch("CREATE TABLE future_state(value TEXT); INSERT INTO future_state VALUES('preserve');").unwrap();
+        jobs.pragma_update(None,"user_version",version).unwrap(); drop(jobs);
+        let original=fs::read(&path).unwrap();
+        let error=call(root.path(),"kb-snapshot",json!({"noteID":"a"})).unwrap_err();
+        assert!(error.to_string().contains("верси"));
+        assert_eq!(fs::read(&path).unwrap(),original);
+        assert!(!root.path().join(MIGRATION_DIR).exists());
+        let core=Connection::open(root.path().join(DATABASE)).unwrap();
+        assert!(!has_extension(&core).unwrap());
+    }
+}
+
 #[test]
 fn interrupted_commit_is_recovered_and_future_schema_is_rejected() {
     let root=tempfile::tempdir().unwrap(); setup(root.path()); create(root.path(),"a","Данные");

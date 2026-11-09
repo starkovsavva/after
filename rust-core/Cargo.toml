@@ -34,6 +34,8 @@ fsrs = { version = "=6.6.2", default-features = false }
 libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
 serde = { version = "1", features = ["derive"] }
+# Persisted JSON values participate in CAS and integrity hashes. Parsing the
+# serializer's decimal output must recover the exact original f64 bits.
 serde_json = { version = "1", features = ["float_roundtrip"] }
 rusqlite = { version = "0.40.1", features = ["bundled", "backup"] }
 rust-stemmers = "1.2.0"
