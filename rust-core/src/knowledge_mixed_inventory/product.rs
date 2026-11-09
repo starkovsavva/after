@@ -15,7 +15,7 @@ struct Source {
     fingerprint: String,
 }
 fn note_allowed(
-    resolver: &crate::ai::FeatureResolver,
+    resolver: &crate::ai_config::FeatureResolver,
     note: &crate::notes::CapturedNote,
     folder: Option<&str>,
 ) -> bool {
@@ -38,7 +38,7 @@ fn node_note(note: &crate::notes::CapturedNote) -> Source {
     } else {
         note.title.clone()
     };
-    let fingerprint = crate::knowledge::note_fingerprint(note);
+    let fingerprint = crate::domain::knowledge::note_fingerprint(note);
     Source {
         key: format!("note:{}", note.id),
         value: json!({"kind":"note","noteID":note.id,"revision":note.revision,"title":title,"fingerprint":fingerprint}),
@@ -60,20 +60,7 @@ fn node_meeting(meeting: &MeetingTopicDocument) -> Source {
 // This threshold applies only to this exact model/runtime/template. Other
 // models retain a conservative fallback; a small corpus is no quality promise.
 fn semantic_threshold(root: &Path, manifest: &str) -> f64 {
-    let Ok(config) = crate::semantic::config(root) else {
-        return 0.82;
-    };
-    if config.provider == "managed"
-        && config.model == crate::managed_embeddings::MODEL
-        && config.model_revision == crate::managed_embeddings::REVISION
-        && config.dimensions == 1024
-        && config.document_prefix.is_empty()
-        && crate::semantic::cached_manifest_is_current(root, manifest)
-    {
-        0.58
-    } else {
-        0.82
-    }
+    crate::knowledge_vectors::topic_threshold(root, manifest).unwrap_or(0.82)
 }
 fn cosine(a: &[f32], b: &[f32]) -> f64 {
     a.iter()
@@ -271,9 +258,9 @@ pub(super) fn topics(root: &Path, input: &Value, cancelled: impl Fn() -> bool) -
         "Некорректная страница тем"
     );
     let before = crate::notes::list(root)?;
-    let resolver = crate::ai::FeatureResolver::new(root)?;
+    let resolver = crate::ai_config::FeatureResolver::new(root)?;
     ensure!(
-        crate::ai::live_features(root)?.knowledge_base,
+        crate::ai_config::live_features(root)?.knowledge_base,
         "Включите базу знаний в настройках"
     );
     let notes = before
@@ -335,7 +322,7 @@ pub(super) fn topics(root: &Path, input: &Value, cancelled: impl Fn() -> bool) -
     }
     nodes.sort_by(|a, b| a.key.cmp(&b.key));
     let semantic =
-        crate::semantic::cached_library_centroids(root, &allowed_notes, &allowed_meetings)
+        crate::knowledge_vectors::cached_library_centroids(root, &allowed_notes, &allowed_meetings)
             .ok()
             .flatten();
     let empty = BTreeMap::new();
@@ -350,7 +337,7 @@ pub(super) fn topics(root: &Path, input: &Value, cancelled: impl Fn() -> bool) -
         serde_json::to_vec(&before)? == serde_json::to_vec(&after)?,
         "Заметки изменились. Обновите темы."
     );
-    let current = crate::ai::FeatureResolver::new(root)?;
+    let current = crate::ai_config::FeatureResolver::new(root)?;
     for note in notes {
         ensure!(
             note_allowed(&current, note, folder),
@@ -364,7 +351,7 @@ pub(super) fn topics(root: &Path, input: &Value, cancelled: impl Fn() -> bool) -
     ensure!(
         semantic
             .as_ref()
-            .is_none_or(|(_, m)| crate::semantic::cached_manifest_is_current(root, m)),
+            .is_none_or(|(_, m)| crate::knowledge_vectors::cached_manifest_is_current(root, m)),
         "Смысловой индекс изменился. Обновите темы."
     );
     let total_groups = groups.len();
@@ -386,7 +373,7 @@ pub(super) fn validate_source(root: &Path, input: &Value) -> Result<Value> {
         input["folderID"].is_null() || input["folderID"].is_string(),
         "Некорректная папка"
     );
-    let resolver = crate::ai::FeatureResolver::new(root)?;
+    let resolver = crate::ai_config::FeatureResolver::new(root)?;
     let valid = match source["kind"].as_str() {
         Some("note") => source["noteID"]
             .as_str()
@@ -394,7 +381,7 @@ pub(super) fn validate_source(root: &Path, input: &Value) -> Result<Value> {
             .is_some_and(|note| {
                 note_allowed(&resolver, &note, folder)
                     && source["revision"].as_u64() == Some(note.revision)
-                    && source["fingerprint"] == crate::knowledge::note_fingerprint(&note)
+                    && source["fingerprint"] == crate::domain::knowledge::note_fingerprint(&note)
             }),
         Some("meeting") => source["meetingID"]
             .as_str()

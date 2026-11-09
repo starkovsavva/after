@@ -1,0 +1,40 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-library",
+  "description": "Typed library operations for the local main window.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-get-workspace",
+    "allow-get-meeting",
+    "allow-choose-and-import",
+    "allow-import-status",
+    "allow-import-history",
+    "allow-resume-import",
+    "allow-cancel-queued-import",
+    "allow-cancel-import",
+    "allow-start-recording",
+    "allow-recording-status",
+    "allow-stop-recording",
+    "allow-recoverable-recordings",
+    "allow-recover-recording",
+    "allow-feature-operation",
+    "allow-save-note",
+    "allow-save-folder",
+    "allow-search-library",
+    "core:window:allow-close",
+    "core:window:allow-destroy",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-speech-check-status",
+    "allow-start-speech-check",
+    "allow-cancel-speech-check",
+    "allow-transcription-status",
+    "allow-start-transcription",
+    "allow-resume-transcription",
+    "allow-cancel-transcription",
+    "allow-get-speech-model-configuration",
+    "allow-select-managed-speech-model"
+  ]
+}

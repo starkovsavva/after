@@ -25,8 +25,8 @@ Sources/
 rust-core/src/
   lib.rs                      # JSON-диспетчер и C ABI
   main.rs                     # CLI и входы MCP
-  workspace_repository.rs     # канонический workspace и транзакции
-  workspace_repository/       # операции базы знаний и пересборки заметок
+  workspace_repository.rs     # совместимый API и сборка workspace-сценариев
+  infrastructure/workspace_repository/ # knowledge SQL и пересборка заметок
   notes.rs, folders.rs         # заметки, вложения, папки и профили
   task_workspace.rs, cards.rs # задачи, контекст, история и карточки
   jobs.rs, worker.rs           # долговечная очередь и запуск обработки
@@ -118,8 +118,9 @@ Keychain, авторизацию, процессы и Rust FFI. `AfterApp` вы�
 Контракт старых карточек, версий очереди и frozen snapshots описан в
 [проверке моделей и совместимости](docs/specs/library-data-consistency.md).
 
-[workspace_repository.rs](rust-core/src/workspace_repository.rs) фиксирует
-агрегат, каталог сущностей, receipts и outbox совместно, с CAS и блокировкой
+[SQLite-адаптер workspace](rust-core/src/infrastructure/workspace_repository.rs) фиксирует
+агрегат, каталог сущностей, receipts и outbox совместно;
+[application coordinator](rust-core/src/application/workspace.rs) сохраняет порядок recovery, CAS и блокировки
 workspace. Ревизия защищает от перезаписи конкурентных правок. Неизвестные
 совместимые поля сохранённых объектов не теряются при обновлении известных полей.
 

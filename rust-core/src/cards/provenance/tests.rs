@@ -164,6 +164,8 @@ fn import_proof_handles_original_and_previously_edited_legacy_payloads() {
 #[test]
 fn incomplete_or_unsafe_import_evidence_never_relabels_a_card() {
     for scenario in ["wrong-meta", "wrong-provider", "missing-source", "symlink-source"] {
+        #[cfg(not(unix))]
+        if scenario == "symlink-source" { continue; }
         let temp = tempfile::tempdir().unwrap();
         let mut card = imported();
         if scenario == "missing-source" || scenario == "symlink-source" { card["front"] = json!("Edited import"); }
@@ -174,6 +176,7 @@ fn incomplete_or_unsafe_import_evidence_never_relabels_a_card() {
             summary["provider"] = json!("manual");
             atomic_json(&directory.join("summary.json"), &summary).unwrap();
         }
+        #[cfg(unix)]
         if scenario == "symlink-source" {
             let external = temp.path().join("external.tsv");
             fs::write(&external, "Original question\tOriginal answer\tOriginal context\n").unwrap();

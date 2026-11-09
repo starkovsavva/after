@@ -4,14 +4,14 @@
 //! error paths terminate the entire group, including ffmpeg/uv descendants.
 
 use anyhow::{anyhow, bail, Result};
+use crate::application::speech_launch::{RuntimeGuard, SpeechLaunch};
 use serde_json::{json, Value};
 use std::ffi::OsString;
-use std::fs::OpenOptions;
-use std::os::unix::fs::OpenOptionsExt;
 use std::io::{self, Read, Write};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use after_process_runtime::ProcessTree;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -45,6 +45,9 @@ struct WorkerSpec {
     arguments: Vec<OsString>,
     forwards_plain_progress: bool,
     accepts_speech_key: bool,
+    guard: Option<Box<dyn RuntimeGuard>>,
+    contained: bool,
+    settings: Option<crate::application::speech_launch::SpeechSettings>,
 }
 
 /// Run only an audio/model command. Cloud/local LLM commands are deliberately
@@ -58,23 +61,62 @@ pub fn run_worker(
     speakers: u32,
     diarization: bool,
 ) -> Result<()> {
-    let spec = worker_spec(root, backend, command, meeting, speakers, diarization)?;
-    if !root.join("runtime/venv/bin/python").is_file() {
-        bail!("Сначала установите модели в настройках.");
-    }
-    if !spec.executable.is_file() {
-        bail!("В приложении отсутствует движок распознавания. Повторите установку приложения.");
-    }
+    let settings = crate::infrastructure::speech_settings::capture(root)?;
+    run_worker_selected(root, backend, command, meeting, speakers, diarization, settings)
+}
+
+pub(crate) fn run_worker_selected(
+    root: &Path,
+    backend: &Path,
+    command: &str,
+    meeting: Option<&Path>,
+    speakers: u32,
+    diarization: bool,
+    settings: crate::application::speech_launch::SpeechSettings,
+) -> Result<()> {
+    run_worker_in_scope(root, backend, command, meeting, speakers, diarization, settings, false)
+}
+
+pub(crate) fn run_worker_in_scope(
+    root: &Path, backend: &Path, command: &str, meeting: Option<&Path>,
+    speakers: u32, diarization: bool,
+    settings: crate::application::speech_launch::SpeechSettings, contained: bool,
+) -> Result<()> {
+    let request = worker_request(root, backend, command, meeting, speakers, diarization, settings)?;
     if !backend.join("engine.py").is_file() {
         bail!("В приложении отсутствует модуль распознавания. Повторите установку приложения.");
     }
-    run(root, spec)
+    let mut launch = crate::platform::speech_launch(root)?;
+    if let Some(model) = crate::asr_model::selected_guard(root, &request.settings)? {
+        let mut guards = vec![model];
+        if let Some(runtime) = launch.guard.take() {
+            guards.insert(0, runtime);
+        }
+        launch.guard = Some(Box::new(
+            crate::application::speech_launch::RuntimeGuards(guards),
+        ));
+    }
+    let mut spec = request.with_launch(launch);
+    spec.contained = contained;
+    if !spec.executable.is_file() {
+        bail!("В приложении отсутствует движок распознавания. Повторите установку приложения.");
+    }
+    run_with_completion(root, spec, command == "check-local")
+}
+
+/// Explicit offline preflight shares runtime/model guards and process cleanup
+/// with inference, while projecting unrelated settings/credentials out first.
+pub fn check_local(root: &Path, backend: &Path) -> Result<Value> {
+    run_worker(root, backend, "check-local", None, 0, false)?;
+    Ok(json!({"localInferenceVerified":true,"mediaVerified":true,"diarizationVerified":false}))
 }
 
 /// Install the private Python runtime and ASR dependencies, without a shell
 /// command string, shell profile changes, or passing any API key to the script.
 pub fn install_runtime(root: &Path, backend: &Path) -> Result<()> {
-    let spec = setup_spec(root, backend)?;
+    validate_paths(root, backend)?;
+    let launch = crate::platform::speech_setup(root, backend)?;
+    let spec = WorkerSpec { executable: launch.executable, arguments: launch.arguments, guard: launch.guard, forwards_plain_progress: true, accepts_speech_key: false, settings: None, contained: false };
     if !backend.join("setup.sh").is_file() {
         bail!("В приложении отсутствует установщик моделей. Повторите установку приложения.");
     }
@@ -88,18 +130,23 @@ fn validate_paths(root: &Path, backend: &Path) -> Result<()> {
     Ok(())
 }
 
-fn worker_spec(
+fn worker_request(
     root: &Path,
     backend: &Path,
     command: &str,
     meeting: Option<&Path>,
     speakers: u32,
     diarization: bool,
-) -> Result<WorkerSpec> {
+    settings: crate::application::speech_launch::SpeechSettings,
+) -> Result<WorkerRequest> {
     validate_paths(root, backend)?;
-    if !matches!(command, "prepare" | "transcribe" | "diarize" | "finalize" | "install-local") {
+    if !matches!(command, "check-local" | "prepare" | "transcribe" | "diarize" | "finalize" | "install-local") {
         bail!("Неизвестная команда модуля распознавания.");
     }
+    let settings = if command == "check-local" {
+        let selected = crate::domain::speech_settings::local_snapshot(settings.value())?;
+        crate::application::speech_launch::SpeechSettings::parse(&serde_json::to_vec(&selected)?)?
+    } else { settings };
     let needs_meeting = matches!(command, "transcribe" | "diarize" | "finalize");
     if needs_meeting && meeting.is_none() {
         bail!("Не выбрана встреча для обработки.");
@@ -108,8 +155,6 @@ fn worker_spec(
         bail!("Папка встречи должна иметь абсолютный путь.");
     }
     let mut arguments = vec![
-        OsString::from("--posle-python-host"),
-        root.join("runtime/venv/bin/python").into_os_string(),
         backend.join("engine.py").into_os_string(),
         OsString::from(command),
         OsString::from("--root"),
@@ -126,87 +171,25 @@ fn worker_spec(
             arguments.push(OsString::from("--no-diarization"));
         }
     }
-    Ok(WorkerSpec {
-        executable: native_host_path(&std::env::current_exe()
-            .map_err(|_| anyhow!("Не удалось найти движок приложения."))?),
+    Ok(WorkerRequest {
         arguments,
-        forwards_plain_progress: false,
-        accepts_speech_key: command == "transcribe" && cloud_speech_selected(root),
+        accepts_speech_key: command == "transcribe" && settings.cloud(),
+        settings,
     })
 }
 
-/// Resolve the outer application from either its compatibility CLI executable
-/// or one of its nested helper applications. Helper resources belong to the
-/// enclosing product, rather than the helper's own Contents directory.
-pub fn application_contents(executable: &Path) -> Option<&Path> {
-    let contents = executable.parent()
-        .filter(|path| path.file_name().is_some_and(|name| name == "MacOS"))?
-        .parent().filter(|path| path.file_name().is_some_and(|name| name == "Contents"))?;
-    let package = contents.parent().filter(|path| path.extension().is_some_and(|name| name == "app"))?;
-    if let Some(outer) = package.parent()
-        .filter(|path| path.file_name().is_some_and(|name| name == "Helpers"))
-        .and_then(Path::parent)
-        .filter(|path| path.file_name().is_some_and(|name| name == "Contents"))
-        .filter(|path| path.parent().is_some_and(|parent| parent.extension().is_some_and(|name| name == "app"))) {
-        return Some(outer);
+pub use crate::platform::apple_bundle::application_contents;
+
+struct WorkerRequest {
+    arguments: Vec<OsString>,
+    accepts_speech_key: bool,
+    settings: crate::application::speech_launch::SpeechSettings,
+}
+impl WorkerRequest {
+    fn with_launch(self, mut launch: SpeechLaunch) -> WorkerSpec {
+        launch.arguments.extend(self.arguments);
+        WorkerSpec { executable: launch.executable, arguments: launch.arguments, guard: launch.guard, forwards_plain_progress: false, accepts_speech_key: self.accepts_speech_key, settings: Some(self.settings), contained: false }
     }
-    Some(contents)
-}
-
-/// Production uses a separately branded native helper inside the app. The
-/// ordinary engine binary supports the same private entry point for developers.
-fn native_host_path(engine: &Path) -> PathBuf {
-    application_contents(engine)
-        .map(|contents| {
-            let directory = contents.join("Helpers/После Распознавание.app/Contents/MacOS");
-            let current = directory.join("After Speech");
-            let legacy = directory.join("После Речь");
-            // A process from an earlier version may still see the old bundle
-            // while an update is being applied. Never prefer the legacy file
-            // when the current helper is present.
-            if !current.is_file() && legacy.is_file() { legacy } else { current }
-        })
-        .unwrap_or_else(|| engine.to_owned())
-}
-
-fn setup_spec(root: &Path, backend: &Path) -> Result<WorkerSpec> {
-    validate_paths(root, backend)?;
-    Ok(WorkerSpec {
-        executable: PathBuf::from("/bin/bash"),
-        arguments: vec![OsString::from("-p"), backend.join("setup.sh").into_os_string(), root.as_os_str().to_owned(), native_host_path(&std::env::current_exe()?).into_os_string()],
-        forwards_plain_progress: true,
-        accepts_speech_key: false,
-    })
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SpeechSelection {
-    speech_mode: Option<String>,
-}
-
-/// Match the worker's explicit job snapshot before consulting global settings.
-/// A supplied invalid snapshot must not gain authority from a different disk
-/// selection. Legacy calls without a snapshot use only a bounded regular file,
-/// without following a replacement symlink.
-fn cloud_speech_selected(root: &Path) -> bool {
-    if let Some(snapshot) = std::env::var_os("POSLE_JOB_SETTINGS") {
-        return snapshot.to_str()
-            .and_then(|raw| crate::ai::snapshot_settings::<SpeechSelection>(raw).ok())
-            .is_some_and(|settings| settings.speech_mode.as_deref() == Some("cloud"));
-    }
-    let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(root.join("settings.json")) else { return false; };
-    let Ok(metadata) = file.metadata() else { return false; };
-    const MAX_SETTINGS: u64 = 1024 * 1024;
-    if !metadata.is_file() || metadata.len() > MAX_SETTINGS { return false; }
-    let mut bytes = Vec::new();
-    if file.take(MAX_SETTINGS + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX_SETTINGS {
-        return false;
-    }
-    serde_json::from_slice::<Value>(&bytes).ok()
-        .and_then(|settings| settings.get("speechMode").and_then(Value::as_str).map(|mode| mode == "cloud"))
-        .unwrap_or(false)
 }
 
 /// Text-model credentials never cross into an audio worker. The single speech
@@ -271,27 +254,6 @@ impl Drop for SignalGuard {
     }
 }
 
-struct ChildGroup {
-    child: Child,
-    group: libc::pid_t,
-}
-
-impl ChildGroup {
-    fn signal(&self, signal: libc::c_int) {
-        // A negative PID addresses the private group, never the UI's group.
-        unsafe { libc::kill(-self.group, signal) };
-    }
-}
-
-impl Drop for ChildGroup {
-    fn drop(&mut self) {
-        // Also handles early Rust errors/panics after spawn. wait() reaps the
-        // direct child; killing the group prevents orphan ASR/GPU processes.
-        self.signal(libc::SIGKILL);
-        let _ = self.child.wait();
-    }
-}
-
 fn sensitive_key(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     ["API_KEY", "ACCESS_KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "COOKIE"]
@@ -336,6 +298,10 @@ impl Redactor {
 }
 
 fn run(root: &Path, spec: WorkerSpec) -> Result<()> {
+    run_with_completion(root, spec, false)
+}
+fn run_with_completion(root: &Path, spec: WorkerSpec, speech_check: bool) -> Result<()> {
+    let runtime_guard = spec.guard;
     let _single_worker = WORKER_LOCK.lock().map_err(|_| anyhow!("Предыдущая обработка прервалась. Повторите попытку."))?;
     let _signals = SignalGuard::install()?;
     let initial_parent = unsafe { libc::getppid() };
@@ -349,13 +315,16 @@ fn run(root: &Path, spec: WorkerSpec) -> Result<()> {
         .env("HF_HOME", root.join("cache/huggingface"))
         .env("HF_HUB_DISABLE_TELEMETRY", "1")
         .env("PYTHONUNBUFFERED", "1")
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .process_group(0);
+        .env("PYTHONDONTWRITEBYTECODE", "1");
     sanitize_environment(&mut command, spec.accepts_speech_key, std::env::vars_os());
-    let child = command.spawn().map_err(|_| anyhow!("Не удалось запустить модуль распознавания. Проверьте установку моделей."))?;
-    let group = libc::pid_t::try_from(child.id()).map_err(|_| anyhow!("Не удалось подготовить процесс распознавания."))?;
-    let mut child = ChildGroup { child, group };
-    let stdout = child.child.stdout.take().ok_or_else(|| anyhow!("Не удалось прочитать прогресс обработки."))?;
+    if let Some(settings) = &spec.settings {
+        command.env("POSLE_JOB_SETTINGS", settings.encoded());
+    }
+    if let Some(guard) = &runtime_guard { guard.recheck()?; }
+    if CANCEL_SIGNAL.load(Ordering::Relaxed) != 0 { bail!("Обработка остановлена."); }
+    let spawned = if spec.contained { ProcessTree::spawn_contained(&mut command) } else { ProcessTree::spawn(&mut command) };
+    let mut child = spawned.map_err(|_| anyhow!("Не удалось запустить модуль распознавания. Проверьте установку моделей."))?;
+    let stdout = child.take_stdout().ok_or_else(|| anyhow!("Не удалось прочитать прогресс обработки."))?;
     let pipe_failed = Arc::new(AtomicBool::new(false));
     let reported_error = Arc::new(AtomicBool::new(false));
     let failed_for_reader = Arc::clone(&pipe_failed);
@@ -363,7 +332,7 @@ fn run(root: &Path, spec: WorkerSpec) -> Result<()> {
     let plain_progress = spec.forwards_plain_progress;
     let (sender, receiver) = mpsc::channel();
     let reader = thread::Builder::new().name("posle-worker-progress".into()).spawn(move || {
-        let result = forward_stdout(stdout, plain_progress, &redactor, &error_for_reader);
+        let result = forward_stdout(stdout, plain_progress, &redactor, &error_for_reader, speech_check);
         if result.is_err() { failed_for_reader.store(true, Ordering::Release); }
         let _ = sender.send(result);
     }).map_err(|_| anyhow!("Не удалось прочитать прогресс обработки."))?;
@@ -378,25 +347,25 @@ fn run(root: &Path, spec: WorkerSpec) -> Result<()> {
         if CANCEL_SIGNAL.load(Ordering::Relaxed) != 0 || pipe_failed.load(Ordering::Acquire) || parent_gone {
             cancelled |= CANCEL_SIGNAL.load(Ordering::Relaxed) != 0;
             if termination_started.is_none() {
-                child.signal(libc::SIGTERM);
+                let _ = child.request_stop();
                 termination_started = Some(Instant::now());
             }
         }
         if !killed && termination_started.is_some_and(|start| start.elapsed() >= TERMINATE_GRACE) {
-            child.signal(libc::SIGKILL);
+            let _ = child.kill();
             killed = true;
         }
-        if let Some(status) = child.child.try_wait().map_err(|_| anyhow!("Не удалось дождаться завершения обработки."))? {
+        if let Some(status) = child.try_wait().map_err(|_| anyhow!("Не удалось дождаться завершения обработки."))? {
             break status;
         }
         thread::sleep(Duration::from_millis(25));
     };
     // A failed shell/Python may have left descendants keeping stdout open.
-    child.signal(libc::SIGTERM);
+    let _ = child.request_stop();
     let output = match receiver.recv_timeout(TERMINATE_GRACE) {
         Ok(result) => result,
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            child.signal(libc::SIGKILL);
+            let _ = child.kill();
             receiver.recv_timeout(TERMINATE_GRACE)
                 .map_err(|_| anyhow!("Не удалось завершить модуль распознавания."))?
         }
@@ -457,7 +426,26 @@ fn forward_line(line: &[u8], plain_progress: bool, redactor: &Redactor, reported
     Ok(())
 }
 
-fn forward_stdout(mut input: impl Read, plain_progress: bool, redactor: &Redactor, reported_error: &AtomicBool) -> io::Result<()> {
+fn forward_stdout(mut input: impl Read, plain_progress: bool, redactor: &Redactor, reported_error: &AtomicBool, speech_check: bool) -> io::Result<()> {
+    let mut completed = false;
+    let mut process = |line: &[u8]| -> io::Result<()> {
+        if speech_check {
+            let value: Value = serde_json::from_slice(line).map_err(io::Error::other)?;
+            if completed { return Err(io::Error::other("Unexpected output after speech check completion")); }
+            if !matches!(value["event"].as_str(), Some("done" | "progress" | "error")) {
+                return Err(io::Error::other("Invalid speech check frame"));
+            }
+            if value["event"] == "done" {
+                if value.as_object().is_none_or(|fields|fields.len()!=4)
+                    || value["localInferenceVerified"] != true || value["mediaVerified"] != true
+                    || value["diarizationVerified"] != false {
+                    return Err(io::Error::other("Invalid speech check completion"));
+                }
+                completed = true;
+            }
+        }
+        forward_line(line, plain_progress, redactor, reported_error)
+    };
     let mut buffer = [0_u8; 4096];
     let mut line = Vec::with_capacity(4096);
     let mut oversized = false;
@@ -470,26 +458,101 @@ fn forward_stdout(mut input: impl Read, plain_progress: bool, redactor: &Redacto
         if count == 0 { break; }
         for byte in &buffer[..count] {
             if *byte == b'\n' {
-                if !oversized { forward_line(&line, plain_progress, redactor, reported_error)?; }
+                if !oversized { process(&line)?; }
                 line.clear(); oversized = false;
             } else if !oversized {
                 if line.len() < MAX_LINE_BYTES { line.push(*byte); }
-                else { line.clear(); oversized = true; }
+                else {
+                    if speech_check { return Err(io::Error::other("Oversized speech check output")); }
+                    line.clear(); oversized = true;
+                }
             }
         }
     }
     if !line.is_empty() && !oversized {
-        forward_line(&line, plain_progress, redactor, reported_error)?;
+        process(&line)?;
+    }
+    if speech_check && !completed && !reported_error.load(Ordering::Acquire) {
+        return Err(io::Error::other("Missing speech check completion"));
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::apple_bundle::native_host_path;
+    fn worker_spec(root: &Path, backend: &Path, command: &str, meeting: Option<&Path>, speakers: u32, diarization: bool) -> Result<WorkerSpec> {
+        Ok(worker_request(root,backend,command,meeting,speakers,diarization,crate::infrastructure::speech_settings::capture(root)?)?.with_launch(crate::platform::macos_speech::worker(root,&std::env::current_exe()?)?))
+    }
+    fn setup_spec(root: &Path, backend: &Path) -> Result<WorkerSpec> {
+        validate_paths(root, backend)?;
+        let launch = crate::platform::macos_speech::setup(root,backend,&std::env::current_exe()?)?;
+        Ok(WorkerSpec { executable: launch.executable, arguments: launch.arguments, guard: launch.guard, forwards_plain_progress:true, accepts_speech_key:false, settings:None, contained:false })
+    }
+
     use super::*;
+    #[cfg(target_os = "macos")]
+    use std::process::Child;
 
     fn strings(spec: &WorkerSpec) -> Vec<String> {
         spec.arguments.iter().map(|argument| argument.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn speech_check_requires_one_closed_completion_not_just_successful_eof() {
+        let valid = json!({"event":"done","localInferenceVerified":true,"mediaVerified":true,"diarizationVerified":false}).to_string();
+        let redactor = Redactor::from_variables(Vec::<(OsString,OsString)>::new());
+        for bytes in [String::new(), "{}\n".into(), "{\"event\":\"done\"}\n".into(),
+            format!("{valid}\n{valid}\n"), format!("{valid}\n{{\"event\":\"error\",\"message\":\"late\"}}\n"),
+            format!("{}\n",json!({"event":"done","localInferenceVerified":false,"mediaVerified":true,"diarizationVerified":false})),
+            "x".repeat(MAX_LINE_BYTES+1)] {
+            assert!(forward_stdout(bytes.as_bytes(),false,&redactor,&AtomicBool::new(false),true).is_err());
+        }
+        assert!(forward_stdout(format!("{valid}\n").as_bytes(),false,&redactor,&AtomicBool::new(false),true).is_ok());
+    }
+
+    #[test]
+    fn preflight_has_no_meeting_or_credential_grant() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("settings.json"), br#"{"speechMode":"local","diarization":false,"asrModelPath":"/selected/model","speechApiKey":"private-probe-fixture"}"#).unwrap();
+        let spec = worker_spec(root.path(), Path::new("/trusted/backend"), "check-local", None, 0, false).unwrap();
+        assert!(!spec.settings.as_ref().unwrap().encoded().contains("private-probe-fixture"));
+        assert!(!spec.accepts_speech_key);
+        let arguments = strings(&spec);
+        assert!(arguments.iter().any(|value| value == "check-local"));
+        assert!(!arguments.iter().any(|value| matches!(value.as_str(), "--meeting" | "--speakers")));
+    }
+
+    #[test]
+    fn worker_receives_the_same_snapshot_after_live_selection_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = root.path().join("settings.json");
+        std::fs::write(&settings, br#"{"speechMode":"local","asrModelPath":"/original/model"}"#).unwrap();
+        let mut spec = worker_spec(root.path(), Path::new("/tmp/backend"), "transcribe", Some(Path::new("/tmp/meeting")), 0, false).unwrap();
+        assert!(!spec.accepts_speech_key);
+        std::fs::write(&settings, br#"{"speechMode":"cloud","asrModelPath":"/changed/model"}"#).unwrap();
+        let received = root.path().join("received.json");
+        // This fixture replaces the platform process adapter, not settings selection.
+        spec.guard = None;
+        spec.executable = "/bin/sh".into();
+        spec.arguments = vec!["-c".into(), "printf '%s' \"$POSLE_JOB_SETTINGS\" > \"$1\"".into(), "fixture".into(), received.clone().into_os_string()];
+        run(root.path(), spec).unwrap();
+        let value: Value = serde_json::from_slice(&std::fs::read(received).unwrap()).unwrap();
+        assert_eq!(value["speechMode"], "local");
+        assert_eq!(value["asrModelPath"], "/original/model");
+    }
+
+    #[test]
+    fn invalid_runtime_guard_prevents_spawning_any_child() {
+        struct Refuse;
+        impl RuntimeGuard for Refuse {
+            fn recheck(&self) -> Result<()> { bail!("selected runtime changed") }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("must-not-exist");
+        let spec = WorkerSpec { executable: "/usr/bin/touch".into(), arguments: vec![marker.clone().into_os_string()], guard: Some(Box::new(Refuse)), forwards_plain_progress:false, accepts_speech_key:false, settings:None, contained:false };
+        assert!(run(root.path(),spec).unwrap_err().to_string().contains("selected runtime changed"));
+        assert!(!marker.exists());
     }
 
     #[test]
@@ -581,16 +644,16 @@ mod tests {
             assert_eq!(spec.accepts_speech_key, command == "transcribe");
         }
         assert!(!setup_spec(root.path(), backend).unwrap().accepts_speech_key);
-        for content in [r#"{"speechMode":"local"}"#, r#"{"mode":"cloud"}"#, "broken JSON"] {
+        for content in [r#"{"speechMode":"local"}"#, r#"{"mode":"cloud"}"#] {
             std::fs::write(root.path().join("settings.json"), content).unwrap();
             assert!(!worker_spec(root.path(), backend, "transcribe", Some(meeting), 0, true).unwrap().accepts_speech_key);
         }
         std::fs::remove_file(root.path().join("settings.json")).unwrap();
-        assert!(!cloud_speech_selected(root.path()));
+        assert!(!crate::infrastructure::speech_settings::capture(root.path()).unwrap().cloud());
         let target = root.path().join("linked-settings.json");
         std::fs::write(&target, r#"{"speechMode":"cloud"}"#).unwrap();
         std::os::unix::fs::symlink(&target, root.path().join("settings.json")).unwrap();
-        assert!(!cloud_speech_selected(root.path()));
+        assert!(crate::infrastructure::speech_settings::capture(root.path()).is_err());
     }
 
     #[test]
@@ -598,11 +661,22 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
         const CHILD_ROOT: &str = "POSLE_TEST_WORKER_SNAPSHOT_ROOT";
         const EXPECT_KEY: &str = "POSLE_TEST_WORKER_EXPECT_SPEECH_KEY";
+        const OVERSIZED: &str = "POSLE_TEST_WORKER_OVERSIZED_SNAPSHOT";
         if let Some(root) = std::env::var_os(CHILD_ROOT) {
             let root = Path::new(&root);
             let expected = std::env::var(EXPECT_KEY).unwrap() == "true";
+            // Linux limits each exec environment string. Construct the rejected
+            // snapshot after entering this isolated test process, preserving
+            // the real environment-based authorization check without E2BIG.
+            if std::env::var_os(OVERSIZED).is_some() {
+                std::env::set_var("POSLE_JOB_SETTINGS", format!(r#"{{"speechMode":"cloud","focus":"{}"}}"#, "x".repeat(256 * 1024)));
+            }
             for name in ["prepare", "transcribe", "diarize", "finalize", "install-local"] {
-                let spec = worker_spec(root, Path::new("/tmp/backend"), name, Some(Path::new("/tmp/meeting")), 0, true).unwrap();
+                let result = worker_spec(root, Path::new("/tmp/backend"), name, Some(Path::new("/tmp/meeting")), 0, true);
+                let spec = match result {
+                    Ok(spec) => spec,
+                    Err(_) => { assert!(!expected); continue; }
+                };
                 let authorized = name == "transcribe" && expected;
                 assert_eq!(spec.accepts_speech_key, authorized, "{name}");
                 let variables: Vec<(OsString, OsString)> = [
@@ -641,8 +715,14 @@ mod tests {
             std::fs::write(root.path().join("settings.json"), json!({"speechMode":disk_mode}).to_string()).unwrap();
             let mut child = Command::new(std::env::current_exe().unwrap());
             child.args(["--exact", "worker::tests::queued_speech_credentials_follow_the_validated_snapshot_in_isolated_children", "--nocapture"])
-                .env(CHILD_ROOT, root.path()).env(EXPECT_KEY, expected.to_string()).env_remove("POSLE_JOB_SETTINGS");
-            if let Some(snapshot) = snapshot { child.env("POSLE_JOB_SETTINGS", snapshot); }
+                .env(CHILD_ROOT, root.path()).env(EXPECT_KEY, expected.to_string()).env_remove("POSLE_JOB_SETTINGS").env_remove(OVERSIZED);
+            if let Some(snapshot) = snapshot {
+                if snapshot.to_str().is_some_and(|raw| raw.len() > 256 * 1024) {
+                    child.env(OVERSIZED, "1");
+                } else {
+                    child.env("POSLE_JOB_SETTINGS", snapshot);
+                }
+            }
             let output = child.output().unwrap();
             assert!(output.status.success(), "isolated case {index}: {}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         }
@@ -716,10 +796,13 @@ mod tests {
         let Some(directory) = std::env::var_os("POSLE_WORKER_TEST_DIRECTORY") else { return; };
         let directory = PathBuf::from(directory);
         let result = run(&directory, WorkerSpec {
+            guard: None,
             executable: PathBuf::from("/bin/bash"),
             arguments: vec![directory.join("fixture.sh").into_os_string(), directory.join("pids").into_os_string()],
             forwards_plain_progress: false,
             accepts_speech_key: false,
+            settings: None,
+            contained: false,
         });
         assert!(result.unwrap_err().to_string().contains("остановлена"));
     }

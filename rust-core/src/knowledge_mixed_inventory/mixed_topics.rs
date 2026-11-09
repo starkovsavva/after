@@ -48,7 +48,7 @@ struct Drafts {
 }
 
 fn permitted_notes(root:&Path,folder:Option<&str>,workspace:&crate::notes::NotesWorkspace)->Result<Vec<CapturedNote>> {
-    let resolver=crate::ai::FeatureResolver::new(root)?;
+    let resolver=crate::ai_config::FeatureResolver::new(root)?;
     let mut notes=Vec::new();
     for note in &workspace.notes {
         if note.kind!="note" || note.trashed_at.is_some() {continue;}
@@ -122,7 +122,7 @@ fn build(root:&Path,inventory:&Inventory,checkpoint:&checkpoint::Checkpoint,canc
         matches.truncate(MAX_MEETINGS_PER_TOPIC);
         if !matches.is_empty() {
             let mut sources=vec![SourceRef::Note{id:note.id.clone(),revision:note.revision,
-                fingerprint:crate::knowledge::note_fingerprint(note)}];
+                fingerprint:crate::domain::knowledge::note_fingerprint(note)}];
             let mut explanations=BTreeSet::new();
             for (index,_,shared,evidence) in matches {
                 for stem in shared {if let Some((word,_))=terms.get(&stem) {explanations.insert(word.clone());}}

@@ -6,9 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 const MAX_META: u64 = 1_048_576;
@@ -40,7 +39,7 @@ fn safe_read(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
         Err(e) => return Err(e.into()),
     };
     ensure!(info.is_file() && !info.file_type().is_symlink() && info.len() <= limit, "Недоступный файл встречи");
-    let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    let mut file = crate::platform_fs::open_read(path)?;
     ensure!(file.metadata()?.is_file() && file.metadata()?.len() <= limit, "Недоступный файл встречи");
     let mut bytes = Vec::new();
     (&mut file).take(limit + 1).read_to_end(&mut bytes)?;
@@ -55,10 +54,10 @@ fn shortened(value: &str, limit: usize) -> String {
 }
 fn profile(root: &Path, id: &str, folder: Option<&str>) -> Result<String> {
     let source = json!({"meetingID":id});
-    let resolver = crate::ai::FeatureResolver::new(root)?;
+    let resolver = crate::ai_config::FeatureResolver::new(root)?;
     ensure!(resolver.features_for(&source)?.knowledge_base && resolver.in_scope(&source, &json!({"folderID":folder})),
         "Источник недоступен в выбранной области базы знаний");
-    Ok(crate::ai::profile_for_input(root, &source)?.fingerprint)
+    Ok(crate::ai_config::profile_for_input(root, &source)?.fingerprint)
 }
 
 /// Only persisted, fully published transcript segments and summaries whose
@@ -135,7 +134,7 @@ pub(crate) fn snapshot(root: &Path, id: &str, folder: Option<&str>) -> Result<(V
 pub(crate) fn scan(root: &Path, folder: Option<&str>, limit: usize) -> Result<(Vec<MeetingSource>, bool)> {
     ensure!((1..=2_000).contains(&limit), "Некорректный лимит источников");
     let meetings = crate::storage::list_meetings(root)?;
-    let resolver = crate::ai::FeatureResolver::new(root)?;
+    let resolver = crate::ai_config::FeatureResolver::new(root)?;
     let mut result = Vec::new();
     let mut partial = false;
     let mut examined = 0usize;
@@ -177,7 +176,7 @@ fn note(root: &Path, id: &str, revision: u64) -> Result<crate::notes::CapturedNo
     let note = crate::notes::load_note_snapshot(root, id)?;
     ensure!(note.kind == "note" && note.trashed_at.is_none() && note.revision == revision,
         "Заметка изменилась или недоступна. Обновите подсказки.");
-    ensure!(crate::ai::FeatureResolver::new(root)?.features_for(&json!({"noteID":id}))?.knowledge_base,
+    ensure!(crate::ai_config::FeatureResolver::new(root)?.features_for(&json!({"noteID":id}))?.knowledge_base,
         "База знаний выключена для этой заметки");
     Ok(note)
 }
@@ -287,6 +286,7 @@ mod tests {
         assert!(!scan(root.path(),Some("closed-folder"),10).unwrap().0.iter().any(|s|s.meeting_id=="closed"));
     }
     #[test]
+    #[cfg(unix)]
     fn long_transcript_leaves_room_for_current_summary_and_symlinks_fail() {
         use std::os::unix::fs::symlink;
         let root=fixture();

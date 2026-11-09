@@ -169,7 +169,7 @@ fn call_optional(root: &Path, name: &str, args: Map<String, Value>, search_enabl
     ensure!(name != SEARCH.name || search_enabled, "Поиск по материалам не включён для этого подключения");
     let mut request = input(root, name, args)?;
     if request["command"]=="task-list" {
-        let profiles=crate::ai::FeatureResolver::new(root)?;
+        let profiles=crate::ai_config::FeatureResolver::new(root)?;
         let requested_offset=request["offset"].as_u64().unwrap_or(0) as usize;
         let limit=request["limit"].as_u64().unwrap_or(200).clamp(1,500) as usize;
         let mut tasks=Vec::new(); let mut offset=0usize; let mut result=json!({});

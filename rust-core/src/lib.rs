@@ -1,10 +1,28 @@
+pub(crate) mod application;
+pub(crate) mod infrastructure;
+pub mod domain;
+pub mod platform_fs;
+mod ai_config;
+pub mod desktop;
+mod desktop_import;
+mod desktop_queue;
+mod desktop_queue_executor;
+pub mod desktop_queue_service;
+mod desktop_media;
+pub mod desktop_platform;
 mod platform;
-// Keep the established crate paths while selecting the real native adapters.
 #[cfg(target_os = "macos")]
-pub use platform::{embedded_speech, python_runtime};
+pub use platform::embedded_speech;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use platform::python_runtime;
+#[cfg(target_os = "macos")]
+use platform::managed_embedding_transport;
+#[cfg(unix)]
 pub mod media;
+#[cfg(unix)]
 pub mod ai;
 pub mod chatgpt;
+#[cfg(unix)]
 pub mod models;
 pub mod storage;
 pub mod notes;
@@ -12,37 +30,49 @@ pub mod creation_origin;
 pub mod folders;
 pub mod workspace_repository;
 pub mod cards;
+#[cfg(unix)]
 pub mod trash;
+#[cfg(unix)]
 pub mod voice;
 pub mod task_workspace;
+#[cfg(unix)]
 pub mod mcp;
-pub mod scoped_share;
 pub mod search;
+#[cfg(unix)]
 pub mod semantic;
-pub mod managed_embeddings;
-// Verified Unix-socket transport used by the built-in embedding lifecycle.
-#[cfg(target_os = "macos")]
-use platform::managed_embedding_transport;
+#[cfg(unix)]
 pub mod code_index;
+#[cfg(unix)]
 pub mod tracker_sync;
+#[cfg(unix)]
 pub mod knowledge;
-pub mod knowledge_rebuild_ai;
+#[cfg(unix)]
 pub mod worker;
 pub mod jobs;
+pub mod desktop_worker;
 pub mod corrections;
+#[cfg(unix)]
 pub mod source_snapshot;
+
+#[cfg(unix)]
+pub mod scoped_share;
+#[cfg(unix)]
+pub mod managed_embeddings;
+#[cfg(unix)]
+pub mod knowledge_rebuild_ai;
 pub mod knowledge_contract;
 pub(crate) mod knowledge_meetings;
-// Closed experiment. It is not a filesystem identity oracle and is never
-// consulted by the product while legacy writers can bypass its transitions.
-#[cfg(test)]
+mod knowledge_vectors;
+mod source_cleanup;
+#[cfg(all(test, unix))]
 mod meeting_incarnation;
-// Internal, unexposed foundation for indexing meeting sources in mixed topics.
 #[allow(dead_code)]
 mod knowledge_mixed_inventory;
+#[cfg(unix)]
 pub mod assistant_find;
+#[cfg(unix)]
 pub mod assistant_note_find;
-// Internal foundation only; no FFI/CLI/MCP route exposes these capabilities.
+#[cfg(unix)]
 #[allow(dead_code)]
 mod scoped_agent;
 
@@ -72,14 +102,15 @@ fn data_path(root: &Path, relative: &str) -> Result<PathBuf> {
     Ok(root.join(relative))
 }
 
+#[cfg(unix)]
 pub fn request(value: &Value) -> Result<Value> {
     let root = PathBuf::from(value["root"].as_str().context("Нужна папка данных приложения")?);
     if !root.is_absolute() { bail!("Папка данных должна иметь абсолютный путь"); }
     match value["command"].as_str().context("Нет команды ядра")? {
         command if command.starts_with("folder-") || command == "profile-resolve" => folders::dispatch(&root,value),
         command if command.starts_with("trash-") => trash::dispatch(&root,value),
-        command if command.starts_with("tracker-") => tracker_sync::request(&root,command,value),
         command if command.starts_with("agent-share-") => scoped_share::dispatch(&root,value),
+        command if command.starts_with("tracker-") => tracker_sync::request(&root,command,value),
         command if command.starts_with("semantic-") => semantic::dispatch(&root,value),
         command if command.starts_with("code-index-") => code_index::dispatch(&root,value),
         "note-save-from-summary" => {
@@ -99,11 +130,11 @@ pub fn request(value: &Value) -> Result<Value> {
         "source-snapshot" => source_snapshot::snapshot(&root, value),
         "list" => Ok(json!({"meetings": storage::list_meetings(&root)?})),
         "kb-rebuild-generate" => knowledge_rebuild_ai::generate(&root,value),
-        command if command.starts_with("kb-") => workspace_repository::knowledge_dispatch(&root, value),
-        "assistant-find" | "assistant-find-validate" | "assistant-find-validate-list" => assistant_find::dispatch(&root, value),
-        "assistant-note-find" | "assistant-note-validate" => assistant_note_find::dispatch(&root, value),
-        "knowledge-meeting-suggestions" => knowledge_meetings::suggestions(&root, value),
-        "knowledge-meeting-validate" => knowledge_meetings::validate_for_note(&root, value),
+        command if command.starts_with("kb-") => workspace_repository::knowledge_dispatch(&root,value),
+        "assistant-find" | "assistant-find-validate" | "assistant-find-validate-list" => assistant_find::dispatch(&root,value),
+        "assistant-note-find" | "assistant-note-validate" => assistant_note_find::dispatch(&root,value),
+        "knowledge-meeting-suggestions" => knowledge_meetings::suggestions(&root,value),
+        "knowledge-meeting-validate" => knowledge_meetings::validate_for_note(&root,value),
         "knowledge-search" => knowledge::lookup(&root, value),
         "knowledge-validate-source" => knowledge::validate_source(&root, value),
         "search-validate" => search::validate(&root, value["meetingID"].as_str().context("Нет ID встречи")?, value["sourceFingerprint"].as_str().unwrap_or("")),
@@ -130,7 +161,9 @@ pub fn request(value: &Value) -> Result<Value> {
                     bail!("Секреты должны храниться в Связке ключей macOS");
                 }
             }
-            if path.file_name().and_then(|s| s.to_str()) == Some("summary.json") {
+            if path.file_name().and_then(|s| s.to_str()) == Some("settings.json") {
+                infrastructure::settings_store::Store::open(&root)?.replace(data)?;
+            } else if path.file_name().and_then(|s| s.to_str()) == Some("summary.json") {
                 cards::write_compatible_summary(&path, data)?;
             } else {
                 storage::atomic_json(&path, data)?;
@@ -153,6 +186,14 @@ pub fn request(value: &Value) -> Result<Value> {
     }
 }
 
+/// The Windows preview exposes only the bounded desktop protocol. Native
+/// processing and credentials are intentionally unavailable on this platform.
+#[cfg(windows)]
+pub fn request(_value: &Value) -> Result<Value> {
+    bail!("Unsupported Windows preview command. Use the typed desktop bridge.")
+}
+
+#[cfg(unix)]
 /// A meeting association or writable recovery draft does not prove authorship.
 /// A draft inherits AI provenance only from the current generated baseline.
 fn summary_copy_origin(root: &Path, note: &notes::CapturedNote) -> creation_origin::CreationOrigin {
@@ -206,7 +247,7 @@ pub unsafe extern "C" fn posle_free_string(value: *mut c_char) {
     if !value.is_null() { drop(CString::from_raw(value)); }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     #[test]
@@ -340,3 +381,19 @@ mod tests {
         }
     }
 }
+
+#[cfg(unix)]
+pub mod asr_model;
+pub mod local_speech_install;
+#[cfg(unix)]
+pub mod speech_selection;
+
+#[cfg(unix)]
+pub mod speech_job;
+
+#[cfg(unix)]
+mod desktop_speech_queue;
+#[cfg(unix)]
+mod desktop_speech_checks;
+#[cfg(unix)]
+pub mod desktop_speech_service;

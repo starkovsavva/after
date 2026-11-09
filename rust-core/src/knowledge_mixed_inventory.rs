@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use crate::knowledge_meetings::{self, MeetingSource};
 
 mod checkpoint;
+mod checkpoint_files;
 mod mixed_topics;
 mod product;
 
@@ -138,7 +139,7 @@ fn page(inventory: &Inventory, cursor: Option<&Cursor>, limit: usize) -> Result<
     let end = (start + limit).min(inventory.ids.len());
     let root=&inventory.root;
     let folder=inventory.folder.as_deref();
-    let resolver = crate::ai::FeatureResolver::new(root)?;
+    let resolver = crate::ai_config::FeatureResolver::new(root)?;
     let mut documents = Vec::new();
     let mut skipped = if start == 0 { inventory.unknown } else { 0 };
     for id in &inventory.ids[start..end] {
@@ -293,6 +294,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn checkpoint_refuses_symlinked_index_folder() {
         use std::os::unix::fs::symlink;
         let root=setup();
@@ -305,6 +307,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn checkpoint_recovers_empty_file_and_refuses_symlinked_database() {
         use std::os::unix::fs::{OpenOptionsExt, symlink};
         let root=setup();
@@ -339,6 +342,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn checkpoint_refuses_linked_sqlite_sidecars_without_touching_target() {
         use std::os::unix::fs::symlink;
         let root=setup();

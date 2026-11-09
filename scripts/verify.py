@@ -13,9 +13,11 @@ import tempfile
 
 PROJECT = Path(__file__).resolve().parents[1]
 PROFILES = {
+    "desktop": "Portable Rust core, frontend, host and real-engine IPC checks (no Swift)",
     "quick": "Swift build/core tests, Python contracts and Rust unit tests",
     "integration": "Rust CLI/FFI/HTTP, generated media, search and runtime migration",
     "native": "Sequential SwiftUI/NSApplication scenarios in disposable libraries",
+    "queue": "Native Swift/Rust queue contracts with synthetic executors (graphical Mac)",
     "release": "All profiles plus the real Sparkle SDK on signed disposable fixtures",
 }
 NATIVE = (
@@ -82,12 +84,40 @@ class Verification:
             self.run("Rust debug CLI and C ABI", self.cargo_command("build"))
             self.built_rust = True
 
+    def desktop(self):
+        if sys.platform.startswith("linux"):
+            probe = subprocess.run(["pkg-config", "--exists", "webkit2gtk-4.1", "gtk+-3.0", "libpulse"], check=False)
+            if probe.returncode:
+                raise RuntimeError("Linux host requires WebKitGTK 4.1, GTK3 and libpulse development libraries. On Arch: sudo pacman -S --needed webkit2gtk-4.1 libpulse")
+        self.run("Domain layer boundaries", [self.python, "scripts/check_layers.py"])
+        self.run("Architecture guard contracts", [self.python, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_layers.py"])
+        self.process_tests()
+        self.run("Rust domain contracts", self.cargo_command("test"))
+        self.build_rust()
+        engine = self.rust / "debug" / ("posle-engine.exe" if os.name == "nt" else "posle-engine")
+        self.run("Stage desktop engine and speech resources", [self.python, "scripts/stage-desktop-engine.py", "--engine", engine])
+        frontend = ["npm.cmd" if os.name == "nt" else "npm", "--prefix", PROJECT / "desktop"]
+        self.run("Frontend production build", [*frontend, "run", "build"])
+        self.run("Frontend contracts", [*frontend, "test"])
+        host = [self.cargo, "test", "--manifest-path", PROJECT / "desktop/src-tauri/Cargo.toml", "--locked", "--target-dir", PROJECT / ".build/tauri"]
+        self.run("Typed host contracts", host)
+        engine = self.rust / "debug" / ("posle-engine.exe" if os.name == "nt" else "posle-engine")
+        fixture_env = self.env | {"AFTER_TEST_ENGINE_PATH": str(engine)}
+        self.run("Host to actual canonical engine", [*host, "--test", "real_engine", "--", "--ignored"], env=fixture_env)
+        self.run("Native speech queue ownership and source integrity", [*host, "--test", "speech_queue", "--", "--ignored"], env=fixture_env)
+        self.run("Real engine through Tauri IPC and ACL", [*host, "--lib", "--", "--ignored"], env=fixture_env)
+
     def quick(self):
+        self.run("Domain layer boundaries", [self.python, "scripts/check_layers.py"])
+        self.process_tests()
         self.build_swift()
         self.core_tests()
         self.run("Python backend contracts", [self.python, "-m", "unittest", "discover", "-s", "backend", "-v"])
         self.run("Release tooling contracts", [self.python, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py", "-v"])
         self.run("Rust domain contracts", self.cargo_command("test"))
+
+    def process_tests(self):
+        self.run("Scoped process-tree contracts", [self.cargo, "test", "--manifest-path", PROJECT / "process-runtime/Cargo.toml", "--locked", "--target-dir", self.rust])
 
     def core_tests(self):
         probe = subprocess.run(["xcrun", "--find", "xctest"], capture_output=True, check=False)
@@ -136,22 +166,32 @@ class Verification:
         self.build_rust()
         binary = self.swift / "debug/After"
         for scenario in NATIVE:
-            with tempfile.TemporaryDirectory(prefix="posle-native-check-", dir="/private/tmp") as fixture:
-                if scenario not in ("folders", "folder-jobs", "meeting-rename", "responsiveness", "contexts", "feature-ui", "recording"):
-                    # Existing scenarios exercise optional workflows deliberately.
-                    Path(fixture, "settings.json").write_text(json.dumps({"features": {key: True for key in ("cards", "tasks", "calendar", "assistant", "semanticSearch")}}))
-                env = self.env | {"POSLE_DATA_DIR": fixture, "POSLE_RUST_ENGINE": str(self.engine), "POSLE_RUST_LIBRARY": str(self.library),
-                                  "POSLE_UNVERIFIED_PYTHON_RUNTIME_FOR_TESTS": "1"}
-                self.run(f"Native {scenario}", [binary, "--preview", "--check-" + scenario], env=env, timeout=240)
-                if scenario == "recording-sessions":
-                    self.run("Native capture writer through real finalize", [self.python, "scripts/e2e_media.py",
-                        "--python", self.python, "--engine", self.engine, "--native-capture",
-                        Path(fixture) / "capture-writer/static"], env=self.env | {"POSLE_UNVERIFIED_PYTHON_RUNTIME_FOR_TESTS": "1"}, timeout=240)
+            self.native_scenario(scenario)
         with tempfile.TemporaryDirectory(prefix="posle-ui-check-", dir="/private/tmp") as fixture:
             self.run("Synthetic UI fixture", [self.python, "scripts/preview.py", fixture])
             env = self.env | {"POSLE_DATA_DIR": fixture, "POSLE_RUST_ENGINE": str(self.engine), "POSLE_RUST_LIBRARY": str(self.library),
                                   "POSLE_UNVERIFIED_PYTHON_RUNTIME_FOR_TESTS": "1"}
             self.run("UI geometry and interactions", [binary, "--preview", "--check-ui-consistency"], env=env, timeout=300)
+
+    def queue(self):
+        self.build_swift()
+        self.build_rust()
+        self.native_scenario("queue")
+
+    def native_scenario(self, scenario):
+        if scenario not in NATIVE:
+            raise RuntimeError("Unknown native verification scenario")
+        binary = self.swift / "debug/After"
+        with tempfile.TemporaryDirectory(prefix="posle-native-check-", dir="/private/tmp") as fixture:
+            if scenario not in ("folders", "folder-jobs", "meeting-rename", "responsiveness", "contexts", "feature-ui", "recording"):
+                Path(fixture, "settings.json").write_text(json.dumps({"features": {key: True for key in ("cards", "tasks", "calendar", "assistant", "semanticSearch")}}))
+            env = self.env | {"POSLE_DATA_DIR": fixture, "POSLE_RUST_ENGINE": str(self.engine), "POSLE_RUST_LIBRARY": str(self.library),
+                              "POSLE_UNVERIFIED_PYTHON_RUNTIME_FOR_TESTS": "1"}
+            self.run(f"Native {scenario}", [binary, "--preview", "--check-" + scenario], env=env, timeout=240)
+            if scenario == "recording-sessions":
+                self.run("Native capture writer through real finalize", [self.python, "scripts/e2e_media.py",
+                    "--python", self.python, "--engine", self.engine, "--native-capture",
+                    Path(fixture) / "capture-writer/static"], env=self.env | {"POSLE_UNVERIFIED_PYTHON_RUNTIME_FOR_TESTS": "1"}, timeout=240)
 
     def release(self):
         self.quick()

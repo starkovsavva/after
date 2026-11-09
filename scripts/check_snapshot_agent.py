@@ -72,7 +72,8 @@ class Client:
 
 
 def run(engine, library, old_library=None):
-    with tempfile.TemporaryDirectory(prefix="after-snapshot-mcp-", dir="/private/tmp") as temporary:
+    directory = "/private/tmp" if Path("/private/tmp").is_dir() else tempfile.gettempdir()
+    with tempfile.TemporaryDirectory(prefix="after-snapshot-mcp-", dir=directory) as temporary:
         root = Path(temporary)
         (root / "settings.json").write_text(json.dumps({"features": {"tasks": True, "knowledgeBase": True}}))
         selected = note(library, root, "public", "ANCHOR Approved exact source version one.")

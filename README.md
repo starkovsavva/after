@@ -57,5 +57,8 @@
 при работе с облаком аудио или текст отправляются выбранному провайдеру.
 API оплачивается отдельно; подключение ChatGPT использует лимиты подписки.
 
+Ключи и сессии хранятся в Связке ключей macOS.
+
 [Модели и настройка](docs/setup.md) · [ChatGPT](docs/chatgpt.md) ·
-[Сборка и проверки](docs/development.md) · [MIT](LICENSE)
+[Сборка и проверки](docs/development.md) · [Разработка Linux-клиента](docs/linux.md) ·
+[Архитектура](docs/architecture.md) · [MIT](LICENSE) · [Сторонние компоненты](THIRD_PARTY.md)

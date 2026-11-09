@@ -17,7 +17,7 @@ use std::path::Path;
 use std::time::Duration;
 use uuid::Uuid;
 
-const DB: &str = "kb-agent-grants.sqlite";
+use crate::infrastructure::agent_store_layout::DATABASE as DB;
 const MAX_SOURCES: usize = 50;
 const MAX_LIFETIME: i64 = 24 * 60 * 60;
 const MAX_RESPONSE: usize = 24 * 1024;
@@ -494,7 +494,6 @@ pub(crate) fn reconcile_deleted_sources(root:&Path)->Result<usize> {
     let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let directory=crate::notes::directory(root)?;
     let _notes_lock=crate::notes::try_lock(&directory)?;
-    crate::corrections::recover_notes_transaction(&directory)?;
     let snapshot=crate::workspace_repository::load_locked(&directory)?;
     let workspace:crate::notes::NotesWorkspace=serde_json::from_value(snapshot.value)?;
     let present:HashSet<String>=workspace.notes.into_iter().filter(|n|n.kind=="note")

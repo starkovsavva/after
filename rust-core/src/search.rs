@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::Duration;
@@ -21,11 +22,12 @@ const MAX_TRANSCRIPT: u64 = 64 * 1_048_576;
 const MAX_DOCUMENT: usize = 200_000;
 const MAX_ROWS_PER_MEETING: usize = 100_000;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     static SYNC_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(unix)]
 fn private_directory(path: &Path) -> Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(path)?;
     let info = fs::symlink_metadata(path)?;
@@ -33,26 +35,13 @@ fn private_directory(path: &Path) -> Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
-fn regular_private(path: &Path) -> Result<File> {
-    if let Ok(info) = fs::symlink_metadata(path) {
-        ensure!(info.is_file() && !info.file_type().is_symlink(), "Некорректный файл индекса поиска");
-    }
-    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false)
-        .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path)?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    Ok(file)
-}
+#[cfg(windows)]
+fn private_directory(path: &Path) -> Result<()> { crate::platform_fs::private_directory(path) }
+fn regular_private(path: &Path) -> Result<File> { crate::platform_fs::open_private(path,false) }
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
-fn stamp(path: &Path) -> String {
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.is_file() && !m.file_type().is_symlink() =>
-            format!("{}:{}:{}:{}:{}:{}", m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()),
-        Ok(_) => "not-regular".into(),
-        Err(_) => "missing".into(),
-    }
-}
+fn stamp(path: &Path) -> String { crate::platform_fs::stamp(path) }
 fn source_stamp(directory: &Path) -> String {
     ["meta.json", "transcript.json", "summary.json"].iter().map(|name| format!("{name}:{}", stamp(&directory.join(name))))
         .collect::<Vec<_>>().join("|")
@@ -65,7 +54,7 @@ fn snapshot(path: &Path, max_bytes: u64) -> Result<Option<Value>> {
     };
     ensure!(info.is_file() && !info.file_type().is_symlink(), "Ожидался обычный JSON-файл");
     ensure!(info.len() <= max_bytes, "JSON-файл слишком большой для поиска");
-    let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)?;
+    let mut file = crate::platform_fs::open_read(path)?;
     let opened = file.metadata()?;
     ensure!(opened.is_file() && opened.len() <= max_bytes, "JSON-файл слишком большой для поиска");
     let mut bytes = Vec::with_capacity(opened.len() as usize);
@@ -255,9 +244,10 @@ fn initialize(connection: &Connection) -> Result<()> {
     Ok(())
 }
 /// This database is disposable; source JSON is never part of recovery.
-fn open_index(database:&Path) -> Result<(Connection,bool)> {
-    let open=|| -> Result<Connection> {
-        let connection=Connection::open(database).context("Не удалось открыть локальный индекс поиска")?;
+fn open_index(database:&Path) -> Result<(crate::platform_fs::GuardedConnection,bool)> {
+    let _parent_guard=crate::platform_fs::pin_directory(database.parent().context("Invalid index path")?)?;
+    let open=|| -> Result<crate::platform_fs::GuardedConnection> {
+        let connection=crate::platform_fs::sqlite_connection(database,rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE|rusqlite::OpenFlags::SQLITE_OPEN_CREATE).context("Не удалось открыть локальный индекс поиска")?;
         initialize(&connection)?;
         Ok(connection)
     };
@@ -290,7 +280,7 @@ fn remove_meeting(connection: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 fn sync(connection: &mut Connection, root: &Path, lexicon: &Lexicon) -> Result<Vec<String>> {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     SYNC_CALLS.with(|calls| calls.set(calls.get() + 1));
     let library = root.join("meetings");
     private_directory(&library)?;
@@ -399,11 +389,23 @@ fn empty_result() -> Value {
 /// returned values follow request order; the lock is released before returning
 /// evidence to the caller, including callers that subsequently invoke a model.
 pub(crate) fn search_batch(root: &Path, requests: &[(String, String, usize)]) -> Result<Vec<Value>> {
+    search_batch_scoped(root, requests, None)
+}
+
+/// The portable library client uses the same FTS index and ranking. Canonical
+/// folder membership is applied before COUNT/LIMIT, not after a global top-N.
+/// Cards and task notes remain outside this first client capability boundary.
+pub fn search_library(root: &Path, query: &str, folder_id: Option<&str>, limit: usize) -> Result<Value> {
+    if let Some(id) = folder_id { crate::folders::resolve(root, None, Some(id))?; }
+    Ok(search_batch_scoped(root, &[(query.into(), "library".into(), limit)], folder_id)?.remove(0))
+}
+
+fn search_batch_scoped(root: &Path, requests: &[(String, String, usize)], folder_id: Option<&str>) -> Result<Vec<Value>> {
     ensure!(root.is_absolute(), "Папка данных должна иметь абсолютный путь");
     let lexicon = Lexicon::new();
     // Validate the complete batch before opening or updating the derived index.
     let requests = requests.iter().map(|(query, scope, limit)| {
-        ensure!(["all","notes","transcript","cards","meetings"].contains(&scope.as_str()), "Неизвестная область поиска");
+        ensure!(["all","notes","transcript","cards","meetings","library"].contains(&scope.as_str()), "Неизвестная область поиска");
         let (expression, terms) = lexicon.query(query)?;
         Ok(SearchRequest { query: query.clone(), scope: scope.clone(), limit: (*limit).clamp(1, 100), expression, terms })
     }).collect::<Result<Vec<_>>>()?;
@@ -427,35 +429,37 @@ pub(crate) fn search_batch(root: &Path, requests: &[(String, String, usize)]) ->
     let transaction = connection.transaction()?;
     let results = requests.iter().map(|request| {
         if request.expression.is_empty() { return Ok(empty_result()); }
-        query_index(&transaction, root, request, &lexicon, warnings.clone())
+        query_index(&transaction, root, request, &lexicon, warnings.clone(), folder_id)
     }).collect::<Result<Vec<_>>>()?;
     transaction.commit()?;
     Ok(results)
 }
 
-fn profile_visibility(connection:&Connection,root:&Path)->Result<crate::ai::FeatureResolver> {
-    let profiles=crate::ai::FeatureResolver::new(root)?;
+fn profile_visibility(connection:&Connection,root:&Path)->Result<crate::ai_config::FeatureResolver> {
+    let profiles=crate::ai_config::FeatureResolver::new(root)?;
     let ids=connection.prepare("SELECT meeting_id FROM sources")?.query_map([],|row|row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    connection.execute_batch("CREATE TEMP TABLE IF NOT EXISTS profile_visibility(meeting_id TEXT PRIMARY KEY,cards INTEGER NOT NULL,semantic INTEGER NOT NULL); DELETE FROM profile_visibility;")?;
+    connection.execute_batch("CREATE TEMP TABLE IF NOT EXISTS profile_visibility(meeting_id TEXT PRIMARY KEY,cards INTEGER NOT NULL,semantic INTEGER NOT NULL,folder_id TEXT); DELETE FROM profile_visibility;")?;
     for id in ids {
         let features=profiles.features_for(&json!({"meetingID":id}))?;
-        connection.execute("INSERT INTO profile_visibility(meeting_id,cards,semantic) VALUES(?1,?2,?3)",params![id,features.cards,features.semantic_search])?;
+        let folder_id=profiles.folder_for(&json!({"meetingID":id}))?;
+        connection.execute("INSERT INTO profile_visibility(meeting_id,cards,semantic,folder_id) VALUES(?1,?2,?3,?4)",params![id,features.cards,features.semantic_search,folder_id])?;
     }
     Ok(profiles)
 }
-fn query_index(connection: &Connection, root: &Path, request: &SearchRequest, lexicon: &Lexicon, mut warnings: Vec<String>) -> Result<Value> {
+fn query_index(connection: &Connection, root: &Path, request: &SearchRequest, lexicon: &Lexicon, mut warnings: Vec<String>, folder_id: Option<&str>) -> Result<Value> {
     let SearchRequest { query, scope, limit, expression, terms } = request;
     let scope_filter = match scope.as_str() {
         "notes" => "d.kind IN ('overview','item')", "transcript" => "d.kind='transcript'",
-        "cards" => "d.kind='card'", "meetings" => "d.kind='title'", _=>"1=1",
+        "cards" => "d.kind='card'", "meetings" => "d.kind='title'", "library" => "d.kind IN ('title','overview','item','transcript') AND NOT EXISTS (SELECT 1 FROM sources s WHERE s.meeting_id=d.meeting_id AND s.library_kind='cards')", _=>"1=1",
     };
     let profiles=profile_visibility(connection,root)?;
     // Per-folder visibility is applied before COUNT/LIMIT; originals stay indexed.
     let filter = format!("({scope_filter}) AND (EXISTS (SELECT 1 FROM profile_visibility p WHERE p.meeting_id=d.meeting_id AND p.cards=1) OR (d.kind<>'card' AND NOT EXISTS (SELECT 1 FROM sources s WHERE s.meeting_id=d.meeting_id AND s.library_kind='cards')))");
+    let filter=format!("({filter}) AND (?2 IS NULL OR EXISTS (SELECT 1 FROM profile_visibility p WHERE p.meeting_id=d.meeting_id AND p.folder_id=?2))");
     let count_sql = format!("SELECT COUNT(*) FROM documents_fts JOIN documents d ON d.rowid=documents_fts.rowid WHERE documents_fts MATCH ?1 AND {filter}");
-    let mut total: i64 = connection.query_row(&count_sql, [expression], |row|row.get(0))?;
-    let sql = format!("SELECT d.key,d.meeting_id,d.title,d.created_at,d.kind,d.text,d.refs,d.start,d.item_index,d.card_id,d.fingerprint,d.excerpt_text FROM documents_fts JOIN documents d ON d.rowid=documents_fts.rowid WHERE documents_fts MATCH ?1 AND {filter} ORDER BY bm25(documents_fts,1.0,0.8) * CASE d.kind WHEN 'title' THEN 4.0 WHEN 'overview' THEN 2.8 WHEN 'item' THEN 2.4 WHEN 'card' THEN 1.2 ELSE 1.0 END ASC,d.created_at DESC,d.meeting_id ASC,d.key ASC LIMIT ?2");
-    let mut hits = connection.prepare(&sql)?.query_map(params![expression,*limit as i64],|row| {
+    let mut total: i64 = connection.query_row(&count_sql, params![expression,folder_id], |row|row.get(0))?;
+    let sql = format!("SELECT d.key,d.meeting_id,d.title,d.created_at,d.kind,d.text,d.refs,d.start,d.item_index,d.card_id,d.fingerprint,d.excerpt_text FROM documents_fts JOIN documents d ON d.rowid=documents_fts.rowid WHERE documents_fts MATCH ?1 AND {filter} ORDER BY bm25(documents_fts,1.0,0.8) * CASE d.kind WHEN 'title' THEN 4.0 WHEN 'overview' THEN 2.8 WHEN 'item' THEN 2.4 WHEN 'card' THEN 1.2 ELSE 1.0 END ASC,d.created_at DESC,d.meeting_id ASC,d.key ASC LIMIT ?3");
+    let mut hits = connection.prepare(&sql)?.query_map(params![expression,folder_id,*limit as i64],|row| {
         let content: String = row.get(5)?;
         let refs: String = row.get(6)?;
         Ok(json!({"id":row.get::<_,String>(0)?,"meetingID":row.get::<_,String>(1)?,"meetingTitle":row.get::<_,String>(2)?,
@@ -463,9 +467,12 @@ fn query_index(connection: &Connection, root: &Path, request: &SearchRequest, le
             "segmentIDs":serde_json::from_str::<Vec<u64>>(&refs).unwrap_or_default(),"start":row.get::<_,Option<f64>>(7)?,
             "itemIndex":row.get::<_,Option<i64>>(8)?,"cardID":row.get::<_,Option<String>>(9)?,"sourceFingerprint":row.get::<_,String>(10)?}))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
-    if ["all","notes"].contains(&scope.as_str()) {
+    if ["all","notes","library"].contains(&scope.as_str()) {
         let manual = match crate::notes::search_hits(root,query) {
-            Ok(hits)=>hits.into_iter().filter(|hit| hit["noteKind"] != "task" || profiles.features_for(hit).is_ok_and(|f|f.tasks)).collect::<Vec<_>>(),
+            Ok(hits)=>hits.into_iter()
+                .filter(|hit| profiles.in_scope(hit,&json!({"folderID":folder_id})))
+                .filter(|hit| hit["noteKind"] != "task" || (scope != "library" && profiles.features_for(hit).is_ok_and(|f|f.tasks)))
+                .collect::<Vec<_>>(),
             Err(_)=>{ warnings.push("Ручные заметки недоступны для поиска. Проверьте библиотеку заметок.".into()); vec![] }
         };
         total += manual.len() as i64;
@@ -512,12 +519,12 @@ pub fn validate(root: &Path, id: &str, fingerprint: &str) -> Result<Value> {
     let directory = root.join("meetings").join(id);
     let Some(meta) = snapshot(&directory.join("meta.json"), MAX_META).ok().flatten() else { return Ok(json!({"valid":false})); };
     if meta["id"].as_str() != Some(id) { return Ok(json!({"valid":false})); }
-    if !crate::ai::live_features_for(root,Some(id),None)?.cards && meta["libraryKind"] == "cards" { return Ok(json!({"valid":false})); }
+    if !crate::ai_config::live_features_for(root,Some(id),None)?.cards && meta["libraryKind"] == "cards" { return Ok(json!({"valid":false})); }
     let current = format!("{:x}", Sha256::digest(source_stamp(&directory).as_bytes()));
     Ok(json!({"valid":current == fingerprint}))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::storage::atomic_json;

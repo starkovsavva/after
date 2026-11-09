@@ -12,6 +12,19 @@ import e2e_media
 
 
 class VerifyIsolationTests(unittest.TestCase):
+    def setUp(self):
+        # These tests mock all Apple tool invocations. Keep their real temporary
+        # fixtures portable without changing native verification's Mac paths.
+        if verify.sys.platform != 'darwin':
+            temporary_directory = tempfile.TemporaryDirectory
+            def portable_directory(*args, **kwargs):
+                if kwargs.get('dir') == '/private/tmp':
+                    kwargs['dir'] = tempfile.gettempdir()
+                return temporary_directory(*args, **kwargs)
+            patch = mock.patch.object(tempfile, 'TemporaryDirectory', side_effect=portable_directory)
+            patch.start()
+            self.addCleanup(patch.stop)
+
     def arguments(self):
         return argparse.Namespace(
             python=Path('/usr/bin/python3'), swift_build_dir=Path('/private/tmp/posle-verify-swift'),
@@ -27,6 +40,56 @@ class VerifyIsolationTests(unittest.TestCase):
             verify.main()
         controller.assert_not_called()
         self.assertIn('release:', output.getvalue())
+
+    def test_desktop_checks_real_engine_without_swift_or_personal_library(self):
+        controller = self.controller()
+        calls = []
+        controller.run = lambda label, command, **kwargs: calls.append((label, list(map(str, command)), kwargs))
+        with mock.patch.object(verify.subprocess, 'run', return_value=mock.Mock(returncode=0)):
+            controller.desktop()
+        commands = [command for _, command, _ in calls]
+        self.assertFalse(any('swift' in Path(command[0]).name for command in commands))
+        self.assertTrue(any(str(verify.PROJECT / 'process-runtime/Cargo.toml') in command for command in commands))
+        integrations = [(command, kwargs) for _, command, kwargs in calls if '--ignored' in command]
+        self.assertEqual(len(integrations), 3)
+        for command, kwargs in integrations:
+            self.assertIn('AFTER_TEST_ENGINE_PATH', kwargs['env'])
+            self.assertNotIn('POSLE_DATA_DIR', kwargs['env'])
+        self.assertTrue(any('--test' in command and 'real_engine' in command for command in commands))
+        self.assertTrue(any('--test' in command and 'speech_queue' in command for command in commands))
+        staged = next(index for index, command in enumerate(commands) if 'scripts/stage-desktop-engine.py' in command)
+        host = next(index for index, command in enumerate(commands) if str(verify.PROJECT / 'desktop/src-tauri/Cargo.toml') in command)
+        self.assertLess(staged, host)
+        stage_command = commands[staged]
+        expected = str(controller.rust / 'debug' / ('posle-engine.exe' if os.name == 'nt' else 'posle-engine'))
+        self.assertEqual(stage_command[stage_command.index('--engine') + 1], expected)
+
+    @unittest.skipUnless(verify.sys.platform.startswith('linux'), 'Linux dependency preflight')
+    def test_desktop_missing_webkit_fails_before_any_build(self):
+        controller = self.controller()
+        with mock.patch.object(verify.subprocess, 'run', return_value=mock.Mock(returncode=1)), mock.patch.object(controller, 'run') as run:
+            with self.assertRaisesRegex(RuntimeError, 'webkit2gtk-4.1'):
+                controller.desktop()
+        run.assert_not_called()
+
+    def test_queue_profile_runs_only_native_queue_with_owned_engine_and_root(self):
+        controller = self.controller()
+        controller.build_swift = mock.Mock()
+        controller.build_rust = mock.Mock()
+        calls = []
+        def record(label, command, *, env=None, timeout=1200):
+            root = Path(env['POSLE_DATA_DIR'])
+            self.assertTrue(root.is_dir())
+            self.assertEqual(env['POSLE_RUST_LIBRARY'], str(controller.library))
+            self.assertEqual(env['POSLE_RUST_ENGINE'], str(controller.engine))
+            calls.append((list(map(str, command)), root))
+        controller.run = record
+        controller.queue()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0][0], str(controller.swift / 'debug/After'))
+        self.assertIn('--check-queue', calls[0][0])
+        self.assertIn('--preview', calls[0][0])
+        self.assertFalse(calls[0][1].exists())
 
     def test_child_environment_does_not_inherit_real_data_root_or_provider_keys(self):
         with mock.patch.dict(os.environ, {'POSLE_DATA_DIR': '/fixture/private-library', 'OPENAI_API_KEY': 'not-a-real-key', 'PROVIDER_SECRET': 'not-a-real-secret', 'POSLE_JOB_SETTINGS': '{"mode":"cloud"}', 'PYTHONPATH': '/fixture/foreign-modules', 'PYTHONHOME': '/fixture/foreign-home', 'POSLE_RUST_LIBRARY': '/fixture/foreign.dylib', 'POSLE_RUST_ENGINE': '/fixture/foreign-engine', 'POSLE_UNVERIFIED_PYTHON_RUNTIME_FOR_TESTS': '1'}):

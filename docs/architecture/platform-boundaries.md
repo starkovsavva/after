@@ -1,9 +1,10 @@
 # Platform boundaries
 
-The macOS application remains the product implemented by this repository. These
-boundaries separate reusable values and workflow policy from native mechanisms;
-they do not implement a Windows or Linux application. The application version
-remains 0.18.0 during this refactor.
+These Swift boundaries separate reusable values and workflow policy from native
+mechanisms in the macOS client. The repository also contains a Tauri preview for
+Windows/Linux; see [desktop setup](../desktop.md) and [Arch status](../linux.md).
+The 0.18.2 main changes are integrated with the shared Rust domain/application
+layers; full client feature parity is still pending.
 
 ## Swift targets
 
@@ -74,8 +75,10 @@ alerts and URLs that the application does not own.
 
 `rust-core/src/platform/mod.rs` selects implementations under `platform/macos/`:
 
-- `python_runtime.rs`: pinned distribution inventory, held descriptors and loaded
-  image/version verification;
+- `python_runtime.rs`: compiled macOS distribution/layout selection, venv binding
+  and loaded image/version verification; inventory hashing/descriptors live in
+  shared `infrastructure/runtime_tree.rs`, venv config/alias binding in
+  `infrastructure/runtime_venv.rs`;
 - `embedded_speech.rs`: the persistent in-process CPython host and existing C ABI;
 - `managed_embedding_transport.rs`: bounded Unix-socket requests to the verified
   live child, including peer identity, cancellation and timeout checks;
@@ -84,15 +87,27 @@ alerts and URLs that the application does not own.
 - `python_host.rs`: a separate binary-only entry point included by `main.rs`, before
   worker threads start. It is not another in-process host in the library.
 
+The Unix inventory verifier receives required bootstrap files and the library path
+from its caller. It never chooses a distribution or loads Python. Linux synthetic
+fixtures verify ELF-style inventory names and also compile/run the existing
+macOS venv/descriptor contracts; they do not prove a working Linux speech runtime. Linux composition now supplies
+a separate pinned x86_64 GNU policy and the verification CLI. An opt-in real
+archive fixture verifies CPython/SSL and isolated venv execution; a generation installer now owns verified staging and atomic activation through
+`application/runtime_install.rs`. Third-party dependencies and queued speech execution remain pending.
+
 The established crate paths `python_runtime` and `embedded_speech` are re-exported
 for compatibility. The `posle_request`, `posle_free_string`, `posle_speech_run` and
 `posle_speech_set_cancelled` C exports retain their contracts.
 
-Rust domain and persistence modules still use Unix permissions, descriptors,
-locking and process semantics. Moving the Darwin runtime leaves does **not** make
-that crate Windows-ready. No success stubs stand in for missing native adapters.
-A future platform needs its own implementation and threat-model validation, plus
-explicit work on the remaining Unix assumptions.
+Shared Rust values/policies live in `domain/`; workspace/queue orchestration lives
+in `application/`, with SQL/files/clock adapters in `infrastructure/`. The desktop
+workspace and queue use `platform_fs` for Unix/Windows protections. Knowledge SQL
+extensions share that adapter, while optional cached semantic evidence uses the
+`knowledge_vectors` boundary. Windows reports an unavailable semantic adapter; it
+does not return synthetic vectors or attest freshness. Legacy AI, scoped-agent
+and media workflows still contain Unix assumptions. Moving Darwin runtime leaves
+alone does not establish full Windows/Linux parity. No success stubs stand in for
+missing native adapters.
 
 The Rust repository owns the library's SQLite persistence. Embedded Python must
 use that boundary rather than opening `core.sqlite` with a second SQLite runtime
@@ -154,3 +169,15 @@ The Ubuntu CI job checks the installed Swift 6 toolchain, builds `AfterCore` and
 The macOS job checks the native graph and the application build. Local validation
 of this refactor was performed on macOS; adding the Ubuntu job is not evidence of
 an executed Linux pass, and neither job establishes a Linux or Windows UI/runtime.
+
+Linux `runtime_active.rs` selects one fully verified generation from a bounded
+activation record. UUID, target, version and interpreter location are checked
+before reading the distribution or following venv aliases. Its guard pins scope
+identities, base inventory and venv binding; it never treats the active pointer as
+an execution grant. Atomic pointer updates affect future selections. The real
+archive fixture retains a selected guard while switching to another generation.
+Selection does not attest third-party package provenance. Speech launch is now
+composed through `application/speech_launch.rs`: Linux executes verified standalone
+CPython, macOS selects its existing branded helper/setup adapter. Shared `worker.rs`
+owns credentials/progress/signals/process scope and retains the runtime guard through
+child cleanup. Apple bundle path compatibility lives in `platform/apple_bundle.rs`.

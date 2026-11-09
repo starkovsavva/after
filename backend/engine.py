@@ -68,14 +68,14 @@ def progress(message: str, fraction: float = -1):
 
 
 def load(path: Path, default=None):
-    if path.name == "settings.json" and os.environ.get("POSLE_JOB_SETTINGS"):
-        raw = os.environ["POSLE_JOB_SETTINGS"]
-        if len(raw) > 262144:
-            raise RuntimeError("Конфигурация задания слишком большая.")
-        snapshot = json.loads(raw)
-        if not isinstance(snapshot, dict):
-            raise RuntimeError("Некорректные настройки задания.")
-        return snapshot
+    if path.name == "settings.json":
+        from job_settings import snapshot
+        try:
+            selected = snapshot()
+        except ValueError as error:
+            raise RuntimeError(str(error)) from error
+        if selected is not None:
+            return selected
     if not path.exists():
         return default
     return json.loads(path.read_text(encoding="utf-8"))
@@ -995,7 +995,20 @@ def transcribe(directory: Path, root: Path, count: int, use_diarization: bool):
             emit("done", count=len(segments), duration=duration)
 
 
-WORKER_COMMANDS = ("prepare", "install-local", "finalize", "transcribe", "diarize", "discover-models")
+def check_local(root: Path):
+    from speech_check import check
+    settings = load(root / "settings.json", {})
+    def select():
+        return resolve_asr(root, allow_download=False)
+    def render(path):
+        ffmpeg("-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "1",
+               "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", path)
+    with contextlib.redirect_stdout(sys.stderr):
+        result = check(settings, select, lambda selected: ASRAdapter(selected, root), render)
+    emit("done", **result)
+
+
+WORKER_COMMANDS = ("check-local", "prepare", "install-local", "finalize", "transcribe", "diarize", "discover-models")
 
 
 def parse_arguments(argv=None):
@@ -1022,10 +1035,14 @@ def main():
     os.umask(0o077)
     os.environ.setdefault("HF_HOME", str(args.root / "cache" / "huggingface"))
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
-    if args.command in ("prepare", "transcribe", "finalize", "diarize"):
+    if args.command == "check-local":
+        os.environ["HF_HUB_OFFLINE"] = "1"
+    if args.command in ("check-local", "prepare", "transcribe", "finalize", "diarize"):
         from media_runtime import configure
-        configure(args.root)
-    if args.command == "prepare":
+        configure(args.root, Path(sys.prefix))
+    if args.command == "check-local":
+        check_local(args.root)
+    elif args.command == "prepare":
         prepare(args.root)
     elif args.command == "install-local":
         install_local(args.root)
