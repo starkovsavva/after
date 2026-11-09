@@ -253,6 +253,8 @@ enum CardsNativeChecks {
     }
     private static func verifyOriginFilters(root: URL, app: AppStore) async throws {
         let bridge = try RustBridge.shared.get()
+        let originalFeatures = app.settings.features
+        defer { app.settings.features = originalFeatures }
         let data = try bridge.request(root: root, command: "card-save", arguments: [
             "front": "origin common manual", "back": "Ручная карточка", "newDeckTitle": "Origins fixture"
         ])
@@ -273,11 +275,44 @@ enum CardsNativeChecks {
             cards[index]["segmentIDs"] = [7]
             cards[index]["context"] = "Сохранённая цитата источника"
         }
+        // Exact pre-provenance card-save shape, even in an AI summary. The
+        // creator's UUID/edit marker proves this card, not its meeting source.
+        cards[0].removeValue(forKey: "creationOrigin")
+        cards[0]["id"] = UUID().uuidString.lowercased()
+        cards[0]["editedAt"] = 1_700_000_000
+        cards[0]["context"] = ""; cards[0]["segmentIDs"] = [Int]()
         cards[2]["kind"] = "concept"
-        summary["cards"] = cards
+        summary["cards"] = cards; summary["provider"] = "openai"; summary["model"] = "fixture-summary"
         // Seed synthetic provenance only inside run()'s guarded disposable root.
         // Production creation commands own these fields and generic writes cannot forge them.
         try JSONSerialization.data(withJSONObject: summary).write(to: summaryURL, options: .atomic)
+        let metaURL = app.meetingDirectory(meetingID).appendingPathComponent("meta.json")
+        var meta = try JSONSerialization.jsonObject(with: bridge.read(root: root, url: metaURL)) as! [String: Any]
+        meta.removeValue(forKey: "libraryKind"); meta["source"] = "fixture-meeting.wav"
+        try JSONSerialization.data(withJSONObject: meta).write(to: metaURL, options: .atomic)
+        // A real import supplies its immutable TSV, deterministic IDs and deck
+        // metadata. Removing only the new marker recreates the old file shape.
+        let tsvURL = root.appendingPathComponent("legacy-origin-import.tsv")
+        try Data("#separator:tab\n#html:false\n#columns:Front\tBack\nlegacy imported origin\tСтарый импорт\n".utf8).write(to: tsvURL)
+        let importedData = try bridge.request(root: root, command: "cards-import", arguments: [
+            "path": tsvURL.path, "separator": "tab", "title": "Legacy imported origins fixture"
+        ])
+        struct ImportedFixture: Decodable { let meeting: Meeting }
+        let imported = try JSONDecoder().decode(ImportedFixture.self, from: importedData)
+        let importedURL = app.meetingDirectory(imported.meeting.id).appendingPathComponent("summary.json")
+        var importedSummary = try JSONSerialization.jsonObject(with: bridge.read(root: root, url: importedURL)) as! [String: Any]
+        var importedCards = importedSummary["cards"] as! [[String: Any]]
+        for index in importedCards.indices { importedCards[index].removeValue(forKey: "creationOrigin") }
+        importedSummary["cards"] = importedCards
+        let legacyImportBytes = try JSONSerialization.data(withJSONObject: importedSummary)
+        try legacyImportBytes.write(to: importedURL, options: .atomic)
+        let importedWorkspace = CardsWorkspace()
+        await importedWorkspace.reload(root: root, meetingID: imported.meeting.id)
+        try expect(importedWorkspace.entries.count == 1 && importedWorkspace.entries[0].card.creationOrigin == .imported &&
+                   MaterialFilterSet(origins: [.manual]).includesOrigin(importedWorkspace.entries[0].card.creationOrigin),
+                   "An actual pre-provenance import must project as imported and match created-by-me")
+        let afterImportRead = try Data(contentsOf: importedURL)
+        try expect(afterImportRead == legacyImportBytes, "Legacy origin projection must not rewrite an imported source")
         let otherData = try bridge.request(root: root, command: "card-save", arguments: [
             "front": "other origin common ai", "back": "Другая колода", "newDeckTitle": "Other origins fixture"
         ])
@@ -291,7 +326,7 @@ enum CardsNativeChecks {
         let workspace = CardsWorkspace()
         await workspace.reload(root: root, meetingID: meetingID)
         try expect(workspace.errors.isEmpty && workspace.entries.map(\.card.creationOrigin) == [.manual, .ai, .imported, .unknown, .unknown],
-                   "Card DTO must use per-card origin; absent and future values remain unknown even with meeting citations")
+                   "A legacy saved UUID must project manual; source-only and future values remain unknown in the same AI meeting")
         guard let manual = workspace.entries.first else { throw AppError.message("Origin fixture is missing") }
         await workspace.rate(root: root, entry: manual, rating: 3, meetingID: meetingID)
         try expect(workspace.error == nil && workspace.entries.first?.review?.count == 1 && workspace.entries.first?.isDue == false,
@@ -373,6 +408,19 @@ enum CardsNativeChecks {
         try await NativePickerChecks.select(title: "Origins fixture", identifier: "cards.deck", in: [host])
         try await wait(host, window) { hasCount(1) && descendants(host, as: NSTableView.self).contains { $0.numberOfRows == 1 && $0.selectedRow == 0 } }
         try await chooseOrigin(.all, count: 5)
+        app.settings.features.knowledgeBase = false
+        try NativeTabNavigation.press("cards.filters.button", in: host)
+        try await wait(host, window) { MaterialFilterNativeNavigation.contains("cards.filters.apply", host: host) }
+        try await MaterialFilterNativeNavigation.add(L("Тема источника"), prefix: "cards.filters", host: host)
+        try await wait(host, window) { MaterialFilterNativeNavigation.contains("cards.filters.topic.error", host: host) }
+        try expect(!NativeTabNavigation.contains("cards.filters.error", in: host) && hasCount(5),
+                   "Browsing a disabled topic catalog must show its error inside the draft without filtering cards")
+        try MaterialFilterNativeNavigation.press("cards.filters.cancel", host: host)
+        try await wait(host, window) {
+            !MaterialFilterNativeNavigation.contains("cards.filters.apply", host: host)
+                && !NativeTabNavigation.contains("cards.filters.error", in: host) && hasCount(5)
+        }
+        app.settings.features = originalFeatures
         try NativeTabNavigation.press("cards.filters.button", in: host)
         try await wait(host, window) { MaterialFilterNativeNavigation.contains("cards.filters.apply", host: host) }
         try await MaterialFilterNativeNavigation.add(L("Происхождение"), prefix: "cards.filters", host: host)
@@ -428,14 +476,38 @@ enum CardsNativeChecks {
         try await search("common", count: 2)
         try await chooseOrigin(.manual, count: 1)
         try await snapshot("manual-light", origin: .manual, count: 1)
+        try NativeTabNavigation.press("cards.mode.study", in: host)
+        try await wait(host, window) {
+            hasCount(0) && NativeTabNavigation.contains("cards.empty.due", in: host)
+                && NativeTabNavigation.contains("cards.empty.show-matching", in: host)
+        }
+        try expect(!NativeTabNavigation.contains("cards.empty.filters", in: host) && !NativeTabNavigation.contains("cards.empty.search", in: host),
+                   "A matching future card must be distinguished from an empty query or filter intersection")
+        try NativeTabNavigation.press("cards.empty.show-matching", in: host)
+        try await wait(host, window) { hasCount(1) && hasOrigin(.manual) && NativeTabNavigation.isSelected("cards.mode.all", in: host) }
+        try expect(descendants(host, as: NSTextField.self).contains { $0.placeholderString == L("Найти карточку") && $0.stringValue == "common" },
+                   "Showing all matching cards must preserve the search and origin criterion")
         try await chooseOrigin(.ai, count: 1)
         try await snapshot("ai-dark", scheme: .dark, origin: .ai, count: 1)
         try await search("manual", count: 0)
-        try expect(NativeTabNavigation.contains("cards.empty.filters", in: host) && NativeTabNavigation.contains("cards.filters.clear-all", in: host),
-                   "A query/origin intersection must expose an explicit empty state and clear control")
+        try expect(NativeTabNavigation.contains("cards.empty.search", in: host) && NativeTabNavigation.contains("cards.search.clear", in: host),
+                   "A query that excludes otherwise matching origin cards must explain the empty search")
+        try NativeTabNavigation.press("cards.search.clear", in: host)
+        try await wait(host, window) { hasOrigin(.ai) && hasCount(1) }
+        try NativeTabNavigation.press("cards.filters.button", in: host)
+        try await wait(host, window) { MaterialFilterNativeNavigation.contains("cards.filters.apply", host: host) }
+        try await MaterialFilterNativeNavigation.add(L("Тип карточки"), prefix: "cards.filters", host: host)
+        try await wait(host, window) { MaterialFilterNativeNavigation.contains("cards.filters.kind.concept", host: host) }
+        try MaterialFilterNativeNavigation.press("cards.filters.kind.concept", host: host)
+        try MaterialFilterNativeNavigation.press("cards.filters.apply", host: host)
+        try await wait(host, window) {
+            hasCount(0) && NativeTabNavigation.contains("cards.empty.filters", in: host)
+                && NativeTabNavigation.contains("cards.filters.clear-all", in: host)
+        }
+        try expect(!NativeTabNavigation.contains("cards.empty.due", in: host),
+                   "An empty applied criterion intersection must not claim the review schedule is complete")
         try NativeTabNavigation.press("cards.filters.clear-all", in: host)
-        try await wait(host, window) { hasOrigin(.all) && hasCount(1) }
-        try await search("", count: 5)
+        try await wait(host, window) { hasOrigin(.all) && hasCount(5) }
         try NativeTabNavigation.press("cards.mode.study", in: host)
         try await wait(host, window) { NativeTabNavigation.isSelected("cards.mode.study", in: host) && hasCount(4) }
         try await chooseOrigin(.manual, count: 1)
@@ -460,8 +532,10 @@ enum CardsNativeChecks {
             try expect(after == protected[name]!, "Filter changes mutated card content, schedule, rating or undo: " + name)
         }
         await workspace.reload(root: root, meetingID: meetingID)
-        try expect(workspace.entries.first?.review?.count == 1 && workspace.entries.first?.card.segmentIDs == [7]
-                   && workspace.entries.first?.card.context == "Сохранённая цитата источника",
+        try expect(workspace.entries.first?.review?.count == 1 && workspace.entries.first?.card.creationOrigin == .manual &&
+                   workspace.entries.first?.card.segmentIDs == [] && workspace.entries.first?.card.context == "" &&
+                   workspace.entries.dropFirst().first?.card.segmentIDs == [7] &&
+                   workspace.entries.dropFirst().first?.card.context == "Сохранённая цитата источника",
                    "Origin filters must preserve ratings and source links")
         let restartedHost = NSHostingView(rootView: CardsWorkspaceView(meetingID: meetingID).environmentObject(app).frame(width: 700, height: 560))
         restartedHost.sizingOptions = []; restartedHost.frame = NSRect(x: 0, y: 0, width: 700, height: 560)

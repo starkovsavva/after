@@ -177,12 +177,20 @@ fn lock_jobs(root: &Path) -> Result<Option<Connection>> {
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     connection.busy_timeout(Duration::from_secs(5))?;
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    ensure!(version <= 2, "Очередь создана более новой версией After");
+    crate::jobs::validate_schema_version(version)?;
     connection.execute_batch("BEGIN IMMEDIATE")?;
-    if version > 0 {
+    let has_jobs: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs')",
+        [], |row| row.get(0))?;
+    if has_jobs {
         let active: i64 = connection.query_row(
             "SELECT COUNT(*) FROM jobs WHERE state IN ('queued','running')", [], |row| row.get(0))?;
         ensure!(active == 0, "Дождитесь завершения фоновых задач перед включением базы знаний");
+    } else {
+        let objects: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+            [], |row| row.get(0))?;
+        ensure!(version == 0 && objects == 0, "Не удалось проверить состояние очереди заданий. База сохранена.");
     }
     Ok(Some(connection))
 }

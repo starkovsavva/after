@@ -898,6 +898,7 @@ fn write_deck(root: &Path, plan: &Value, proposal: &Proposal) -> Result<(Value, 
     match fs::symlink_metadata(directory.join("summary.json")) {
         Ok(_) => {
             let existing=read_json(&directory.join("summary.json"),8*1_048_576)?;
+            crate::cards::validate_card_identities(&existing)?;
             for card in &mut cards {
                 if let Some(original)=existing["cards"].as_array().and_then(|items|items.iter().find(|item|item["id"]==card["id"])) {
                     if let Some(origin)=original.get("creationOrigin") { card["creationOrigin"]=origin.clone(); }
@@ -909,6 +910,7 @@ fn write_deck(root: &Path, plan: &Value, proposal: &Proposal) -> Result<(Value, 
         Err(error) => return Err(error.into()),
     }
     let summary = json!({"overview":"","items":[],"cards":cards,"provider":"voice","model":"voice-command","generatedAt":plan["createdAt"],"warnings":[],"overviewClaims":[]});
+    crate::cards::validate_card_identities(&summary)?;
     let title = if proposal.title.trim().is_empty() {
         "Карточки"
     } else {

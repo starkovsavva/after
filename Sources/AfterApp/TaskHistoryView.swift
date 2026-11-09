@@ -26,6 +26,10 @@ struct TaskHistoryView: View {
                         if let value = event.snapshot {
                             Button { snapshot = TaskSnapshotPresentation(snapshot: value) } label: { Label(event.kind == "claimed" ? L("Контекст на момент принятия") : event.kind == "report" ? L("Контекст на момент отчёта") : L("Сохранённый контекст"), systemImage: "shippingbox") }
                                 .buttonStyle(AfterSoftButtonStyle()).font(AppTypography.control).accessibilityIdentifier("tasks.history.snapshot." + event.id)
+                        } else if event.hasUnsupportedSnapshot {
+                            Label(L("Сохранённый контекст имеет неполный или неподдерживаемый формат."), systemImage: "exclamationmark.circle")
+                                .font(AppTypography.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                .accessibilityIdentifier("tasks.history.snapshot-unavailable." + event.id)
                         }
                         ForEach(event.artifacts) { value in
                             Button { artifact = value } label: { Label(value.title, systemImage: value.symbol) }

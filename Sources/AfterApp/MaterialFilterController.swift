@@ -20,6 +20,8 @@ final class MaterialFilterController: ObservableObject {
     @Published private(set) var topics: [MaterialFilterTopic] = []
     @Published private(set) var topicsLoading = false
     @Published private(set) var canLoadMoreTopics = false
+    @Published private(set) var catalogError: String?
+    @Published private(set) var catalogNotice: String?
     @Published private(set) var error: String?
     @Published private(set) var notice: String?
     @Published private(set) var resultsRevision = UUID()
@@ -79,7 +81,6 @@ final class MaterialFilterController: ObservableObject {
     private var topicError: String?
     private var topicContext: Context?
     private var catalog = Catalog()
-    private var topicsRequested = false
     private var topicsLoaded = false
     private var topicGeneration = UUID()
     private var topicRequestID: String?
@@ -99,12 +100,12 @@ final class MaterialFilterController: ObservableObject {
             stopTopics(clear: true)
         }
         selectedTopicIDs = filters.topicIDs
-        if !selectedTopicIDs.isEmpty || topicsRequested { loadTopics(store: store) }
+        if !selectedTopicIDs.isEmpty { loadTopics(store: store) }
         refreshMessages()
     }
 
     func loadTopics(store: AppStore) {
-        self.store = store; topicsRequested = true
+        self.store = store
         let next = Context(store: store, revision: context?.revision ?? "")
         if context != next { context = next; stopTopics(clear: true) }
         guard store.isFeatureEnabled(.knowledgeBase) else {
@@ -112,7 +113,7 @@ final class MaterialFilterController: ObservableObject {
             topicError = L("Для фильтра по теме источника включите базу знаний в настройках → Возможности.")
             refreshMessages(); return
         }
-        guard topicContext != next || (!topicsLoading && !topicsLoaded) else { return }
+        guard topicContext != next || (!topicsLoading && (!topicsLoaded || topicError != nil)) else { return }
         stopTopics(clear: true); topicContext = next
         startTopics(store: store, context: next, more: false)
     }
@@ -123,8 +124,8 @@ final class MaterialFilterController: ObservableObject {
     }
 
     func cancel() {
-        stopTopics(clear: true); topicsRequested = false; context = nil
-        topicError = nil; error = nil; notice = nil
+        stopTopics(clear: true); context = nil; selectedTopicIDs = []
+        topicError = nil; catalogError = nil; catalogNotice = nil; error = nil; notice = nil
         resultsRevision = UUID()
     }
 
@@ -156,9 +157,13 @@ final class MaterialFilterController: ObservableObject {
                 ? L("Некоторые выбранные темы ещё не найдены в загруженной части списка. Покажите ещё темы.")
                 : L("Некоторые выбранные темы больше недоступны. Обновите выбор тем."))
         }
-        error = topicError
         var seen = Set<String>()
-        notice = notices.filter { seen.insert($0).inserted }.joined(separator: "\n").nilIfEmpty
+        catalogError = topicError
+        catalogNotice = notices.filter { seen.insert($0).inserted }.joined(separator: "\n").nilIfEmpty
+        // Browsing an uncommitted topic condition must not change the library's
+        // status, including after the user cancels or removes that condition.
+        error = selectedTopicIDs.isEmpty ? nil : catalogError
+        notice = selectedTopicIDs.isEmpty ? nil : catalogNotice
     }
 
     private func startTopics(store: AppStore, context: Context, more: Bool) {

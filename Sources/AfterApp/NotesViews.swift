@@ -61,7 +61,8 @@ struct NotesWorkspaceView: View {
                                            topicsLoading: filterController.topicsLoading,
                                            onLoadTopics: { filterController.loadTopics(store: app) }, identifier: "notes.meeting.filters",
                                            canLoadMoreTopics: filterController.canLoadMoreTopics,
-                                           onLoadMoreTopics: { filterController.loadMoreTopics(store: app) })
+                                           onLoadMoreTopics: { filterController.loadMoreTopics(store: app) },
+                                           topicsError: filterController.catalogError, topicsNotice: filterController.catalogNotice)
                     if let notice = filterController.notice {
                         Text(notice).font(AppTypography.caption).foregroundStyle(.secondary).accessibilityIdentifier("notes.meeting.filters.notice")
                     }

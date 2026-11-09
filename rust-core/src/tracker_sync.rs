@@ -5,14 +5,14 @@ use crate::notes::{self, CapturedNote, NotesWorkspace};
 use crate::task_workspace::TaskEvent;
 use anyhow::{bail, ensure, Context, Result};
 use reqwest::{blocking::Client, Method, Url};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -149,54 +149,9 @@ struct Journal {
     detached: Vec<String>,
 }
 
-fn database(root: &Path) -> Result<Connection> {
-    let dir = fs::canonicalize(notes::directory(root)?)?;
-    let path = dir.join("tracker-sync.sqlite");
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let p = dir.join(format!("tracker-sync.sqlite{suffix}"));
-        if let Ok(info) = fs::symlink_metadata(&p) {
-            ensure!(
-                info.is_file() && !info.file_type().is_symlink() && info.nlink() == 1,
-                "Некорректный журнал синхронизации"
-            );
-        }
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    let db = Connection::open_with_flags(
-        &path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-            | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
-            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    db.busy_timeout(Duration::from_secs(5))?;
-    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS tracker_journal(id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL);")?;
-    Ok(db)
-}
-fn load(db: &Connection) -> Result<Journal> {
-    let text: Option<String> = db
-        .query_row("SELECT payload FROM tracker_journal WHERE id=1", [], |r| {
-            r.get(0)
-        })
-        .optional()?;
-    match text {
-        Some(text) => {
-            ensure!(
-                text.len() <= MAX_JOURNAL,
-                "Журнал синхронизации слишком большой"
-            );
-            serde_json::from_str(&text).context("Повреждён журнал синхронизации. Данные сохранены.")
-        }
-        None => Ok(Journal::default()),
-    }
-}
+mod persistence;
+use persistence::{database, load, save};
+
 fn ensure_tasks(root: &Path) -> Result<()> {
     ensure!(crate::ai::live_features(root)?.tasks, "Включите «Задачи и проекты» в настройках → Возможности.");
     Ok(())
@@ -209,15 +164,6 @@ fn source_tasks(root:&Path,id:&str)->bool { crate::ai::live_features_for_input(r
 fn save_active(root: &Path, db: &Connection, j: &Journal) -> Result<()> {
     ensure_tasks(root)?;
     save(db, j)
-}
-fn save(db: &Connection, j: &Journal) -> Result<()> {
-    let text = serde_json::to_string(j)?;
-    ensure!(
-        text.len() <= MAX_JOURNAL,
-        "Журнал синхронизации слишком большой"
-    );
-    db.execute("INSERT INTO tracker_journal(id,payload) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",[text])?;
-    Ok(())
 }
 fn configuration(j: &Journal, connection: &str) -> Result<TrackerConfiguration> {
     j.configurations

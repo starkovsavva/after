@@ -4,6 +4,17 @@ import AppKit
 import AfterCore
 import SwiftUI
 
+extension TaskMaterial {
+    /// An explicit reference is not a filesystem grant or a path relative to
+    /// the app's working directory. Only supported absolute targets can open.
+    var workspaceOpenURL: URL? {
+        guard isWorkspace else { return nil }
+        if let path, path.hasPrefix("/") { return URL(fileURLWithPath: path) }
+        return url.flatMap(TaskWorkspaceURL.external)
+    }
+    var isWorkspaceReferenceOnly: Bool { isWorkspace && workspaceOpenURL == nil }
+}
+
 struct TaskMaterialsView: View {
     @ObservedObject private var theme = ThemeController.shared
     @EnvironmentObject private var app: AppStore
@@ -71,19 +82,26 @@ struct TaskMaterialsView: View {
     }
     private func workspaceRow(_ material: TaskMaterial) -> some View {
         HStack(spacing: 12) {
-            Button { open(material) } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: material.symbol).foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(material.title).font(AppTypography.controlStrong)
-                        Text(material.path ?? material.url ?? "").font(AppTypography.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                        if let id = material.id, indexing[id] == true {
-                            Text(cloudIndexing[id] == true ? L("В базе знаний · разрешено облако") : L("В базе знаний · только на Mac")).font(AppTypography.caption).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 5) {
+                Button { open(material) } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: material.symbol).foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(material.title).font(AppTypography.controlStrong)
+                            Text(material.path ?? material.url ?? "").font(AppTypography.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                            if let id = material.id, indexing[id] == true {
+                                Text(cloudIndexing[id] == true ? L("В базе знаний · разрешено облако") : L("В базе знаний · только на Mac")).font(AppTypography.caption).foregroundStyle(.secondary)
+                            }
                         }
-                    }
-                    Spacer(minLength: 0)
-                }.contentShape(Rectangle())
-            }.buttonStyle(.plain).disabled(material.available == false)
+                        Spacer(minLength: 0)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain).disabled(material.available == false || material.isWorkspaceReferenceOnly)
+                    .accessibilityIdentifier("tasks.workspace.open." + (material.id ?? ""))
+                if material.isWorkspaceReferenceOnly {
+                    Text(L("Относительный путь — только сохранённая ссылка")).font(AppTypography.caption).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("tasks.workspace.reference-only." + (material.id ?? ""))
+                }
+            }
             if material.path != nil, let id = material.id {
                 Menu {
                     Toggle(L("Индексировать содержимое"), isOn: Binding(get: { indexing[id] == true }, set: { setIndexing(material, enabled: $0, cloud: cloudIndexing[id] == true) }))
@@ -91,7 +109,8 @@ struct TaskMaterialsView: View {
                     Divider()
                     Text(L("Учитываются gitignore и .posleignore. Скрытые файлы, ключи и .env пропускаются."))
                 } label: { Image(systemName: indexing[id] == true ? "doc.text.magnifyingglass" : "ellipsis.circle").frame(width: 24, height: 24) }
-                    .menuStyle(.borderlessButton).fixedSize().help(L("Индексация папки")).accessibilityLabel(L("Индексация ") + material.title).accessibilityIdentifier("tasks.code-index." + id)
+                    .menuStyle(.borderlessButton).fixedSize().disabled(material.isWorkspaceReferenceOnly)
+                    .help(L("Индексация папки")).accessibilityLabel(L("Индексация ") + material.title).accessibilityIdentifier("tasks.code-index." + id)
             }
             detach(material)
         }.padding(.vertical, 9)
@@ -140,6 +159,10 @@ struct TaskMaterialsView: View {
             return
         }
         if let meetingID = material.meetingID { app.openMeeting(meetingID, tab: "transcript", segmentID: material.segmentIDs.first); return }
+        if material.isWorkspace {
+            if let url = material.workspaceOpenURL { NSWorkspace.shared.open(url) }
+            return
+        }
         if let path = material.path, path.hasPrefix("/") { NSWorkspace.shared.open(URL(fileURLWithPath: path)); return }
         if let url = material.url.flatMap(TaskWorkspaceURL.external) { NSWorkspace.shared.open(url); return }
         notes.error = L("Материал недоступен. Возможно, исходный файл или заметка были удалены.")

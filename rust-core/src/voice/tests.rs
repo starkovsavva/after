@@ -420,6 +420,47 @@ fn retrying_card_publication_preserves_legacy_and_future_provenance_without_netw
     }
 }
 #[test]
+fn partial_card_recovery_rejects_ambiguous_or_invalid_existing_ids_without_replacing_data() {
+    for duplicate in [true,false] {
+        let root=crate::voice::enabled_test_root();
+        let mut proposal=proposed("createCards","");
+        proposal.cards=vec![ProposedCard{kind:"concept".into(),front:"RTO".into(),back:"Recovery time objective".into(),context:String::new()}];
+        let p=planned(root.path(),json!({}),proposal.clone());
+        let workspace=notes::list(root.path()).unwrap();
+        let plan=workspace.voice_plans.iter().find(|item|item["planID"]==p["planID"]).unwrap();
+        let (target,_,_)=write_deck(root.path(),plan,&proposal).unwrap();
+        let directory=root.path().join("meetings").join(target["id"].as_str().unwrap());
+        let mut summary=read_json(&directory.join("summary.json"),8*1_048_576).unwrap();
+        if duplicate {
+            let mut second=summary["cards"][0].clone(); second["front"]=json!("A distinct original question");
+            summary["cards"].as_array_mut().unwrap().push(second);
+        } else { summary["cards"][0]["id"]=json!(""); }
+        crate::storage::atomic_json(&directory.join("summary.json"),&summary).unwrap();
+        fs::remove_file(directory.join("meta.json")).unwrap();
+        let before=fs::read(directory.join("summary.json")).unwrap();
+        let source_before=fs::read(directory.join("voice-cards.txt")).unwrap();
+        let error=write_deck(root.path(),plan,&proposal).unwrap_err().to_string();
+        assert!(error.contains("идентификатор"),"{error}");
+        assert_eq!(fs::read(directory.join("summary.json")).unwrap(),before);
+        assert_eq!(fs::read(directory.join("voice-cards.txt")).unwrap(),source_before);
+        assert!(!directory.join("meta.json").exists());
+    }
+}
+#[test]
+fn new_voice_deck_rejects_invalid_output_identity_before_publishing_any_file() {
+    let root=crate::voice::enabled_test_root();
+    let mut proposal=proposed("createCards","");
+    proposal.cards=vec![ProposedCard{kind:"concept".into(),front:"RTO".into(),back:"Recovery time objective".into(),context:String::new()}];
+    let p=planned(root.path(),json!({}),proposal.clone());
+    let workspace=notes::list(root.path()).unwrap();
+    let mut plan=workspace.voice_plans.iter().find(|item|item["planID"]==p["planID"]).unwrap().clone();
+    plan["operationID"]=json!("x".repeat(300));
+    let directory=crate::storage::meeting_directory(root.path(),plan["deckID"].as_str().unwrap()).unwrap();
+    let error=write_deck(root.path(),&plan,&proposal).unwrap_err().to_string();
+    assert!(error.contains("идентификатор"),"{error}");
+    for file in ["meta.json","summary.json","voice-cards.txt"] { assert!(!directory.join(file).exists()); }
+}
+#[test]
 fn canonical_summary_completion_checks_current_source_before_mutation() {
     let root = crate::voice::enabled_test_root();
     let id = fixture(root.path());

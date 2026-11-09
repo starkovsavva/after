@@ -112,6 +112,7 @@ enum TaskWorkspaceNativeChecks {
         let previousAX = NSApp.accessibilityAttributeValue(ax)
         NSApp.accessibilitySetValue(true, forAttribute: ax)
         defer { NSApp.accessibilitySetValue(previousAX, forAttribute: ax) }
+        try await historicalProjection(app: app, notes: notes, taskID: first.id, absoluteFolder: folder)
         try await creationDraft(notes)
         try await authoritativeEditing(notes)
         try hiddenProjectScope(app, notes: notes, noteID: originalNote.id, taskID: first.id)
@@ -180,7 +181,80 @@ enum TaskWorkspaceNativeChecks {
         notes.captureDrafts.removeAll(); _ = notes.flushCaptureDrafts()
         print("PASS: real native list/history/materials, exact external navigation, board and light/dark/narrow renders")
         try await BoardDragNativeChecks.run(app: app)
-        print("15 native task workspace E2E groups passed")
+        print("16 native task workspace E2E groups passed")
+    }
+
+    private static func historicalProjection(app: AppStore, notes: NotesStore, taskID: String, absoluteFolder: URL) async throws {
+        for kind in ["folder", "repository"] {
+            _ = try required(notes.linkTaskMaterial(TaskMaterial(kind: kind, title: "Relative " + kind, path: "relative-" + kind),
+                                                    to: fresh(notes, taskID)), notes.error)
+        }
+        let data = try RustBridge.shared.get().request(root: notes.root, command: "task-get", arguments: ["taskID": taskID])
+        let current = try JSONDecoder().decode(TaskWorkspace.self, from: data)
+        let raw = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        let rawHistory = raw["history"] as! [[String: Any]]
+        guard let reportIndex = rawHistory.firstIndex(where: { ($0["artifacts"] as? [Any])?.isEmpty == false }),
+              let supportedEvent = current.history.first(where: { $0.snapshot != nil && $0.artifacts.isEmpty }) else {
+            throw AppError.message("Historical projection needs a real frozen claim and report artifact")
+        }
+        var projected = current
+        let unsupported: [[String: Any]] = [[:], ["task": ["id": taskID, "title": "Old frozen title"], "materials": []]]
+        for snapshot in unsupported {
+            var taskJSON = raw, events = rawHistory
+            events[reportIndex]["snapshot"] = snapshot; taskJSON["history"] = events
+            projected = try JSONDecoder().decode(TaskWorkspace.self, from: JSONSerialization.data(withJSONObject: taskJSON))
+            let report = projected.history[reportIndex]
+            try expect(projected.id == current.id && projected.title == current.title && projected.materials == current.materials &&
+                       projected.history.count == current.history.count && report.text == current.history[reportIndex].text &&
+                       report.artifacts == current.history[reportIndex].artifacts && report.snapshot == nil && report.hasUnsupportedSnapshot,
+                       "An unsupported Rust-compatible snapshot must leave its task, report, artifacts and other history intact")
+            let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(projected)) as! [String: Any]
+            let roundTrip = (encoded["history"] as! [[String: Any]])[reportIndex]["snapshot"] as! [String: Any]
+            try expect(NSDictionary(dictionary: roundTrip).isEqual(to: snapshot), "Task exports must retain unsupported frozen JSON")
+        }
+        let report = projected.history[reportIndex]
+        let artifact = try required(report.artifacts.first, "Real report artifact is missing")
+        projected.history = [report, supportedEvent]
+        let historyHost = NSHostingView(rootView: ScrollView { TaskHistoryView(task: projected).environmentObject(app).padding(20) }.frame(width: 850, height: 650))
+        historyHost.sizingOptions = []; historyHost.frame = NSRect(x: 0, y: 0, width: 850, height: 650)
+        let historyWindow = NSWindow(contentRect: historyHost.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        historyWindow.contentView = historyHost; historyWindow.makeKeyAndOrderFront(nil)
+        defer { historyWindow.orderOut(nil); historyWindow.contentView = nil }
+        try await waitForLayout(historyHost, historyWindow) {
+            nodes(historyHost).contains { $0.identifier == "tasks.history.snapshot-unavailable." + report.id } &&
+            nodes(historyHost).contains { $0.identifier == "tasks.history.snapshot." + supportedEvent.id } &&
+            nodes(historyHost).contains { $0.identifier == "tasks.history.artifact." + artifact.id }
+        }
+        try expect(!nodes(historyHost).contains { $0.identifier == "tasks.history.snapshot." + report.id },
+                   "An unsupported snapshot cannot expose a fabricated valid-context action")
+        try press(historyHost, identifier: "tasks.history.artifact." + artifact.id)
+        try await waitForLayout(historyHost, historyWindow) {
+            guard let sheet = historyWindow.attachedSheet?.contentView else { return false }
+            return nodes(sheet).contains { $0.identifier == "tasks.artifact.contents." + artifact.id }
+        }
+        try press(historyWindow.attachedSheet!.contentView!, identifier: "tasks.artifact.close")
+        try await waitForLayout(historyHost, historyWindow) { historyWindow.attachedSheet == nil }
+        historyWindow.orderOut(nil)
+
+        let relative = current.materials.filter { $0.path?.hasPrefix("relative-") == true }
+        try expect(relative.count == 2 && relative.allSatisfy { $0.available == true && $0.isWorkspaceReferenceOnly && $0.workspaceOpenURL == nil },
+                   "Canonical relative folder/repository paths must remain preserved references without an implicit base directory")
+        let absolute = try required(current.materials.first { $0.path == absoluteFolder.path }, "Absolute fixture folder is missing")
+        try expect(!absolute.isWorkspaceReferenceOnly && absolute.workspaceOpenURL?.standardizedFileURL.path == absoluteFolder.standardizedFileURL.path,
+                   "Absolute disposable paths must retain the existing open URL contract")
+        let materialHost = NSHostingView(rootView: ScrollView { TaskMaterialsView(notes: notes, task: current).environmentObject(app).padding(20) }.frame(width: 850, height: 900))
+        materialHost.sizingOptions = []; materialHost.frame = NSRect(x: 0, y: 0, width: 850, height: 900)
+        let materialWindow = NSWindow(contentRect: materialHost.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        materialWindow.contentView = materialHost; materialWindow.makeKeyAndOrderFront(nil)
+        defer { materialWindow.orderOut(nil); materialWindow.contentView = nil }
+        try await waitForLayout(materialHost, materialWindow) {
+            relative.allSatisfy { material in
+                nodes(materialHost).contains { $0.identifier == "tasks.workspace.open." + (material.id ?? "") && !$0.enabled } &&
+                nodes(materialHost).contains { $0.identifier == "tasks.workspace.reference-only." + (material.id ?? "") }
+            } && nodes(materialHost).contains { $0.identifier == "tasks.workspace.open." + (absolute.id ?? "") && $0.enabled }
+        }
+        try expect(notes.error == nil, notes.error ?? "Reference rendering must not report a deleted source")
+        print("PASS: sparse frozen snapshots keep report/artifact UI, while relative workspace paths stay explicit non-openable references")
     }
 
     private static func nativeArrowSelection(_ host: NSView, window: NSWindow, notes: NotesStore) async throws {

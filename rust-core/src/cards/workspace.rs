@@ -4,7 +4,7 @@ use anyhow::{bail, ensure, Context, Result};
 use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{fs, path::{Path, PathBuf}};
+use std::{collections::{HashMap, HashSet}, fs, path::{Path, PathBuf}};
 use uuid::Uuid;
 use crate::storage::{atomic_json, meeting_directory, meeting_lock, regular_json, recover_review, schedule};
 
@@ -18,7 +18,8 @@ pub(super) fn read(path: &Path, default: Value) -> Result<Value> {
     }
 }
 fn card_index(summary: &Value, id: &str) -> Result<usize> {
-    summary["cards"].as_array().context("В конспекте нет списка карточек")?.iter().position(|c| c["id"].as_str() == Some(id)).context("Карточка уже удалена")
+    validate_card_identities(summary)?;
+    active_cards(summary)?.iter().position(|c| c["id"].as_str() == Some(id)).context("Карточка уже удалена")
 }
 fn checked_card<'a>(summary: &'a Value, input: &Value) -> Result<(usize, &'a Value)> {
     let index = card_index(summary, text(input, "cardID")?)?;
@@ -27,9 +28,29 @@ fn checked_card<'a>(summary: &'a Value, input: &Value) -> Result<(usize, &'a Val
     Ok((index, card))
 }
 pub(super) fn valid_card(card: &Value) -> bool {
-    ["id", "kind", "front", "back", "context"].iter().all(|k| card[*k].is_string()) &&
+    valid_card_id(card) && ["kind", "front", "back", "context"].iter().all(|k| card[*k].is_string()) &&
         ["front", "back"].iter().all(|key| card[*key].as_str().is_some_and(|text| !text.trim().is_empty())) &&
         card["segmentIDs"].as_array().is_some_and(|ids| ids.iter().all(|id| id.as_i64().is_some()))
+}
+fn valid_card_id(card: &Value) -> bool {
+    card["id"].as_str().is_some_and(|id|!id.trim().is_empty() && id.len()<=256 && !id.contains('\0'))
+}
+pub(super) fn active_cards(summary: &Value) -> Result<&[Value]> {
+    ensure!(summary.is_object(),"Конспект должен содержать объект");
+    match summary.get("cards") {
+        None | Some(Value::Null) => Ok(&[]),
+        Some(Value::Array(cards)) => Ok(cards),
+        Some(_) => bail!("Повреждён список карточек: ожидался массив"),
+    }
+}
+pub(super) fn validate_card_identities(summary: &Value) -> Result<()> {
+    let cards=active_cards(summary)?;
+    let mut ids=HashSet::new();
+    for card in cards {
+        ensure!(valid_card_id(card),"Повреждён идентификатор карточки. Колода сохранена без изменений.");
+        ensure!(ids.insert(card["id"].as_str().unwrap()),"В колоде повторяется идентификатор карточки. Колода сохранена без изменений.");
+    }
+    Ok(())
 }
 fn library(root: &Path, input: &Value) -> Result<Value> {
     let mut entries = Vec::new(); let mut errors = Vec::new();
@@ -44,12 +65,24 @@ fn library(root: &Path, input: &Value) -> Result<Value> {
             let dir = meeting_directory(root,id)?; let _lock = meeting_lock(&dir)?; recover_review(&dir)?;
             let summary = read(&dir.join("summary.json"), Value::Null)?;
             if summary.is_null() { return Ok(()); }
-            let cards = summary["cards"].as_array().context("Конспект не содержит список карточек")?;
+            let cards = active_cards(&summary)?;
+            let provenance=super::provenance::LegacyContext::load(&dir,&meeting,&summary);
+            let mut id_counts=HashMap::new();
+            for card in cards { if let Some(id)=card["id"].as_str() { *id_counts.entry(id).or_insert(0usize)+=1; } }
             let reviews = read(&dir.join("review-state.json"), json!({}))?;
             let examples = read(&dir.join("examples.json"), json!({}))?;
             ensure!(reviews.is_object() && examples.is_object(), "Повреждена история или примеры карточек");
+            let mut reported_duplicates=HashSet::new();
             for card in cards {
+                if !valid_card_id(card) {
+                    errors.push(format!("{}: повреждён идентификатор карточки; карточка пропущена",meeting["title"].as_str().unwrap_or("Встреча")));
+                    continue;
+                }
                 let card_id = card["id"].as_str().unwrap_or("");
+                if id_counts.get(card_id).is_some_and(|count|*count>1) {
+                    if reported_duplicates.insert(card_id) { errors.push(format!("{}: повторяется идентификатор карточки; неоднозначные карточки пропущены",meeting["title"].as_str().unwrap_or("Встреча"))); }
+                    continue;
+                }
                 let review = &reviews[card_id]; let example = &examples[card_id];
                 let valid_review = review.is_null() || (review["due"].as_str().is_some_and(|date| chrono::DateTime::parse_from_rfc3339(date).is_ok()) && review["count"].as_u64().is_some_and(|count| count <= i64::MAX as u64) && review["lastRating"].as_u64().is_some_and(|rating| (1..=4).contains(&rating)));
                 let valid_example = example.is_null() || ["example", "translation", "explanation"].iter().all(|key| example[*key].is_string());
@@ -57,7 +90,7 @@ fn library(root: &Path, input: &Value) -> Result<Value> {
                     errors.push(format!("{}: не удалось прочитать карточку или её историю", meeting["title"].as_str().unwrap_or("Встреча")));
                     continue;
                 }
-                entries.push(json!({"meeting":meeting,"card":card,"sourceStale":summary["sourceStale"].as_bool().unwrap_or(false) || summary["cardsSourceStale"].as_bool().unwrap_or(false),"fingerprint":fingerprint(card),"suspended":card["suspended"].as_bool().unwrap_or(false),"exampleIsStale":!examples[text(card,"id")?].is_null() && examples[text(card,"id")?]["cardFingerprint"].as_str().map(|hash|hash!=fingerprint(card)).unwrap_or(card.get("editedAt").is_some()),"review":reviews[text(card,"id")?],"reviewFingerprint":fingerprint(&reviews[text(card,"id")?]),"example":examples[text(card,"id")?]}));
+                entries.push(json!({"meeting":meeting,"card":provenance.project_v1(card),"sourceStale":summary["sourceStale"].as_bool().unwrap_or(false) || summary["cardsSourceStale"].as_bool().unwrap_or(false),"fingerprint":fingerprint(card),"suspended":card["suspended"].as_bool().unwrap_or(false),"exampleIsStale":!examples[text(card,"id")?].is_null() && examples[text(card,"id")?]["cardFingerprint"].as_str().map(|hash|hash!=fingerprint(card)).unwrap_or(card.get("editedAt").is_some()),"review":reviews[text(card,"id")?],"reviewFingerprint":fingerprint(&reviews[text(card,"id")?]),"example":examples[text(card,"id")?]}));
             }
             Ok(())
         })();
@@ -101,10 +134,14 @@ fn save(root: &Path, input: &Value) -> Result<Value> {
         ensure!(input["cardID"].is_null(), "Карточка не найдена");
         summary=json!({"overview":"","items":[],"cards":[],"provider":"manual","model":"manual","generatedAt":Utc::now().timestamp_millis() as f64/1000.0,"warnings":[],"overviewClaims":[]});
     }
+    validate_card_identities(&summary)?;
+    if summary["cards"].is_null() { summary["cards"]=json!([]); }
     let index = if input["cardID"].as_str().is_some() { Some(checked_card(&summary,input)?.0) } else { None };
     // Creation provenance belongs to the original card, never the latest edit
-    // or a caller-supplied field. In particular, legacy absence stays absent.
+    // or a caller-supplied field. Only proven historical writer signatures can
+    // fill legacy absence during this already authorized write.
     let mut card = index.map(|i|summary["cards"][i].clone()).unwrap_or_else(|| json!({"id":Uuid::new_v4().to_string(),"context":"","segmentIDs":[],"creationOrigin":"manual"}));
+    if index.is_some() { card=super::provenance::LegacyContext::load(&dir,&meta,&summary).project_v1(&card); }
     card["front"]=json!(front); card["back"]=json!(back); card["kind"]=json!(kind); card["editedAt"]=json!(Utc::now().timestamp_millis());
     let cards = summary["cards"].as_array_mut().context("Нет списка карточек")?;
     if let Some(i)=index { cards[i]=card.clone(); } else { ensure!(cards.len()<10_000,"В колоде уже 10 000 карточек"); cards.push(card.clone()); }
@@ -114,12 +151,14 @@ fn save(root: &Path, input: &Value) -> Result<Value> {
 }
 fn mutate(root: &Path, input: &Value, delete: bool) -> Result<Value> {
     let dir = meeting_directory(root,text(input,"meetingID")?)?; let _lock = meeting_lock(&dir)?; recover_review(&dir)?;
-    let mut summary = regular_json(&dir.join("summary.json"))?; let (index,card)=checked_card(&summary,input)?; let old = card.clone();
+    let mut summary = regular_json(&dir.join("summary.json"))?; let (index,card)=checked_card(&summary,input)?;
+    let meta=regular_json(&dir.join("meta.json"))?;
+    let old=super::provenance::LegacyContext::load(&dir,&meta,&summary).project_v1(card);
     if delete {
         summary["cards"].as_array_mut().unwrap().remove(index);
         if summary.get("archivedCards").is_none() { summary["archivedCards"]=json!([]); }
         summary["archivedCards"].as_array_mut().context("Повреждён архив карточек")?.push(super::operations::archive(old,None,Utc::now().timestamp_millis()));
-    } else { summary["cards"][index]["suspended"]=json!(input["suspended"].as_bool().context("Нет состояния повторения")?); }
+    } else { summary["cards"][index]=old; summary["cards"][index]["suspended"]=json!(input["suspended"].as_bool().context("Нет состояния повторения")?); }
     atomic_json(&dir.join("summary.json"),&summary)?;
     Ok(json!({"saved":true}))
 }

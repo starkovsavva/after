@@ -16,7 +16,9 @@ enum MaterialFilterNativeChecks {
         private var blockNext = false
         private var continuation: CheckedContinuation<Void, Never>?
         private var label = "base-"
+        private var failTopics = false
         func setLabel(_ value: String) { label = value }
+        func setFailTopics(_ value: Bool) { failTopics = value }
         func blockNextPage() { blockNext = true }
         func releaseBlocked() { continuation?.resume(); continuation = nil; blocked = false }
         func count(_ command: String) -> Int { calls.filter { $0.command == command }.count }
@@ -28,6 +30,7 @@ enum MaterialFilterNativeChecks {
             calls.append(Call(command: command, offset: offset, folder: input["folderID"] as? String))
             if command == "kb-snapshot" { return Data("{\"workspaceRevision\":1,\"kbRevision\":1}".utf8) }
             if command.hasSuffix("-cancel") { return Data("{\"cancelled\":true}".utf8) }
+            if command == "kb-topics", failTopics { throw AppError.message("Fixture topic catalog is unavailable") }
             let payload: [String: Any]
             if command == "kb-topics" {
                 payload = [
@@ -142,6 +145,37 @@ enum MaterialFilterNativeChecks {
         controller.update(store: app, filters: mixed, target: .cards, revision: "feature-off")
         try expect(!controller.topicsLoading && controller.topics.isEmpty && controller.error != nil,
                    "Disabled topic filtering must explain the required feature and admit no stale sources")
+
+        let originsOnly = MaterialFilterSet(origins: [.manual])
+        controller.update(store: app, filters: originsOnly, target: .cards, revision: "feature-off")
+        try expect(controller.error == nil && controller.notice == nil &&
+                   controller.matchesCard(meetingID: "anything", cardID: "card", filters: originsOnly),
+                   "Removing the applied topic must clear its status without changing origin matching")
+        controller.loadTopics(store: app)
+        try expect(controller.catalogError != nil && controller.error == nil && controller.notice == nil,
+                   "A disabled catalog opened in a draft must explain itself only inside the topic editor")
+        controller.update(store: app, filters: originsOnly, target: .cards, revision: "feature-off")
+        try expect(controller.catalogError != nil && controller.error == nil,
+                   "Cancelling an uncommitted topic condition must not leak its warning into the library")
+        let pagesBeforeDraftCancel = await fixture.count("kb-topics")
+        app.settings.features.knowledgeBase = true
+        controller.update(store: app, filters: originsOnly, target: .cards, revision: "cancelled-topic-draft")
+        try await Task.sleep(for: .milliseconds(250))
+        let pagesAfterDraftCancel = await fixture.count("kb-topics")
+        try expect(!controller.topicsLoading && controller.error == nil && controller.notice == nil &&
+                   pagesAfterDraftCancel == pagesBeforeDraftCancel,
+                   "An origin-only filter must not reopen a previously browsed topic catalog")
+
+        await fixture.setFailTopics(true)
+        controller.loadTopics(store: app)
+        try await wait { !controller.topicsLoading && controller.catalogError != nil }
+        try expect(controller.error == nil && controller.notice == nil,
+                   "A failed catalog in an uncommitted draft must stay separate from library status")
+        await fixture.setFailTopics(false)
+        controller.loadTopics(store: app)
+        try await wait { !controller.topicsLoading && controller.catalogError == nil }
+        try expect(!controller.topics.isEmpty,
+                   "Retry must recover a partial catalog failure rather than reuse its loaded error")
 
         app.settings.features.knowledgeBase = true; app.folderSelection = nil
         await fixture.setLabel("old-"); await fixture.blockNextPage()

@@ -834,7 +834,7 @@ fn preserve_user_cards(previous: &Value, result: &mut Value, segments: &[Segment
     let archived = previous["archivedCards"].as_array().cloned().unwrap_or_default();
     let deleted: HashSet<_> = archived.iter().filter_map(|entry| entry["card"]["id"].as_str()).collect();
     let mut cards = result["cards"].as_array().cloned().context("Нет созданных карточек")?;
-    let previous_cards = previous["cards"].as_array().context("Повреждён список предыдущих карточек; он сохранён")?;
+    let previous_cards = crate::cards::active_cards(previous)?;
     // The generated ID may already identify a card from an earlier run. Keep
     // its creation provenance (including legacy absence and future values),
     // along with compatible unknown fields, while replacing generated text.
@@ -876,7 +876,7 @@ fn preserve_user_cards(previous: &Value, result: &mut Value, segments: &[Segment
     Ok(())
 }
 fn preserve_existing_cards(previous: &Value, result: &mut Value, source_fingerprint: &str) -> Result<()> {
-    let cards = previous["cards"].as_array().context("Повреждён список предыдущих карточек; он сохранён")?;
+    let cards = crate::cards::active_cards(previous)?;
     result["cards"] = json!(cards);
     if let Some(archived) = previous.get("archivedCards") { result["archivedCards"] = archived.clone(); }
     if !cards.is_empty() && (previous["sourceStale"] == true || previous["cardsSourceStale"] == true ||
@@ -899,6 +899,10 @@ fn archive_summary(directory: &Path, summary: &Value) -> Result<()> {
 pub fn summarize(root:&Path,directory:&Path) -> Result<()> { summarize_with_options(root, directory, false) }
 pub fn summarize_with_options(root:&Path,directory:&Path,replace_manual:bool) -> Result<()> {
     let baseline = { let _lock = crate::storage::meeting_lock(directory)?; file_snapshot(&directory.join("summary.json"), 8 * 1_048_576)? };
+    if let Some(bytes) = &baseline {
+        let previous: Value = serde_json::from_slice(bytes).context("Предыдущий конспект повреждён и сохранён без изменений")?;
+        crate::cards::validate_card_identities(&previous)?;
+    }
     if !replace_manual && baseline.as_ref().and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok()).is_some_and(|summary| has_manual_summary(&summary)) {
         bail!("В конспекте есть ваши правки. Подтвердите пересоздание; предыдущая версия будет сохранена в истории.");
     }
@@ -995,12 +999,15 @@ pub fn summarize_with_options(root:&Path,directory:&Path,replace_manual:bool) ->
     if settings.features.cards != live_features_for_input(root,&scope)?.cards {
         bail!("Настройки карточек изменились во время создания. Повторите создание; предыдущий конспект и карточки сохранены.");
     }
-    if let Some(bytes) = baseline {
-        let previous: Value = serde_json::from_slice(&bytes).context("Предыдущий конспект повреждён и сохранён без изменений")?;
-        if generate_cards { preserve_user_cards(&previous, &mut result, &segments)?; }
-        else { preserve_existing_cards(&previous, &mut result, &source_fingerprint)?; }
-        archive_summary(directory, &previous)?;
+    let previous: Option<Value> = baseline.as_ref().map(|bytes|serde_json::from_slice(bytes)).transpose()
+        .context("Предыдущий конспект повреждён и сохранён без изменений")?;
+    if let Some(previous) = &previous {
+        crate::cards::validate_card_identities(previous)?;
+        if generate_cards { preserve_user_cards(previous, &mut result, &segments)?; }
+        else { preserve_existing_cards(previous, &mut result, &source_fingerprint)?; }
     }
+    crate::cards::validate_card_identities(&result)?;
+    if let Some(previous) = &previous { archive_summary(directory, previous)?; }
     atomic_json(&directory.join("summary.json"),&result)?;
     let _=fs::remove_file(directory.join("summary-progress.json"));
     progress(if generate_cards { "Конспект и карточки сохранены" } else { "Конспект сохранён" },1.0);
@@ -1237,6 +1244,7 @@ pub fn expand_note(root:&Path,note_id:&str)->Result<()> {
 fn commit_example(directory: &Path, id: &str, original_card: &Value, original_example: &Value, mut result: Value) -> Result<()> {
     let _lock = crate::storage::meeting_lock(directory)?;
     let summary = crate::storage::regular_json(&directory.join("summary.json"))?;
+    crate::cards::validate_card_identities(&summary)?;
     let current = summary["cards"].as_array().and_then(|cards| cards.iter().find(|card| card["id"] == id));
     if current != Some(original_card) { bail!("Карточка изменилась или была удалена во время создания примера. Ваши правки сохранены."); }
     let path = directory.join("examples.json");
@@ -1257,6 +1265,7 @@ pub fn example(root:&Path,directory:&Path,id:&str) -> Result<()> {
     let (card, previous_example) = {
         let _lock = crate::storage::meeting_lock(directory)?;
         let summary=crate::storage::regular_json(&directory.join("summary.json"))?;
+        crate::cards::validate_card_identities(&summary)?;
         let card=summary["cards"].as_array().and_then(|cards|cards.iter().find(|card|card["id"]==id)).context("Карточка не найдена")?.clone();
         let examples=match file_snapshot(&directory.join("examples.json"),8*1_048_576)? { Some(bytes)=>serde_json::from_slice::<Value>(&bytes)?,None=>json!({}) };
         if !examples.is_object() { bail!("Повреждён список примеров"); }
@@ -1797,6 +1806,79 @@ mod tests {
         atomic_json(&dir.join("summary.json"),&json!({"cards":[]})).unwrap(); assert!(commit_example(dir,"a",&original,&old,value).is_err());
     }
     #[test]
+    fn examples_reject_ambiguous_and_invalid_card_ids_before_generation_or_publication() {
+        for id in ["duplicate", ""] {
+            let root=tempfile::tempdir().unwrap();
+            manual_note_fixture(root.path(),"Fact",None,&[segment(0,"The fact.")]);
+            let dir=root.path().join("meetings/manual-meeting");
+            let original=json!({"id":id,"front":"First question","back":"First answer"});
+            let mut cards=vec![original.clone()];
+            if !id.is_empty() { cards.push(json!({"id":id,"front":"Different question","back":"Different answer"})); }
+            atomic_json(&dir.join("summary.json"),&json!({"cards":cards})).unwrap();
+            let examples=json!({id:{"example":"Keep practice","translation":"Сохранить","explanation":"Old"}});
+            atomic_json(&dir.join("examples.json"),&examples).unwrap();
+            let summary_bytes=fs::read(dir.join("summary.json")).unwrap();
+            let example_bytes=fs::read(dir.join("examples.json")).unwrap();
+            let mut settings=provider_settings("lmstudio","http://127.0.0.1:9"); settings.features.cards=true;
+            save_settings_fixture(root.path(),&settings);
+            let error=example(root.path(),&dir,id).unwrap_err().to_string();
+            assert!(error.contains("идентификатор"),"{error}");
+            let value=json!({"example":"New practice","translation":"Новый","explanation":"New"});
+            let error=commit_example(&dir,id,&original,&examples[id],value).unwrap_err().to_string();
+            assert!(error.contains("идентификатор"),"{error}");
+            assert_eq!(fs::read(dir.join("summary.json")).unwrap(),summary_bytes);
+            assert_eq!(fs::read(dir.join("examples.json")).unwrap(),example_bytes);
+        }
+    }
+    #[test]
+    fn summary_refuses_ambiguous_or_invalid_legacy_ids_before_model_or_archive() {
+        for ids in [vec!["duplicate","duplicate"],vec![""]] {
+            let root=tempfile::tempdir().unwrap();
+            let dir=root.path().join("meetings/invalid-identity");
+            let cards:Vec<_>=ids.iter().enumerate().map(|(i,id)|json!({"id":id,"front":format!("Question {i}"),"back":"Answer","context":"","segmentIDs":[],"editedAt":1})).collect();
+            atomic_json(&dir.join("summary.json"),&json!({"overview":"Keep this","items":[],"cards":cards})).unwrap();
+            let before=fs::read(dir.join("summary.json")).unwrap();
+            let error=summarize(root.path(),&dir).unwrap_err().to_string();
+            assert!(error.contains("идентификатор"),"{error}");
+            assert_eq!(fs::read(dir.join("summary.json")).unwrap(),before);
+            assert!(!dir.join("summary-history").exists());
+            assert!(!dir.join("summary-progress.json").exists());
+        }
+        let root=tempfile::tempdir().unwrap();
+        let dir=root.path().join("meetings/malformed-summary"); fs::create_dir_all(&dir).unwrap();
+        let original=b"malformed previous summary must survive";
+        fs::write(dir.join("summary.json"),original).unwrap();
+        let error=summarize(root.path(),&dir).unwrap_err().to_string();
+        assert!(error.contains("Предыдущий конспект повреждён"),"{error}");
+        assert_eq!(fs::read(dir.join("summary.json")).unwrap(),original);
+        assert!(!dir.join("summary-history").exists());
+    }
+    #[test]
+    fn legacy_absent_or_null_card_list_can_be_regenerated_with_or_without_cards() {
+        for (null,generate_cards) in [(false,false),(true,false),(false,true),(true,true)] {
+            let root=tempfile::tempdir().unwrap();
+            manual_note_fixture(root.path(),"Fact",None,&[segment(0,"The fact.")]);
+            let directory=root.path().join("meetings/manual-meeting");
+            let mut previous=json!({"overview":"Previous","items":[],"futureSummary":{"keep":true}});
+            if null { previous["cards"]=Value::Null; }
+            atomic_json(&directory.join("summary.json"),&previous).unwrap();
+            let mut meta=read(&directory.join("meta.json")).unwrap(); meta["generateCards"]=json!(generate_cards);
+            atomic_json(&directory.join("meta.json"),&meta).unwrap();
+            let source=json!({"facts":[{"kind":"detail","text":"The fact.","owner":"","due":"","segmentIDs":[0]}],"overview":"","studyCards":[{"kind":"concept","front":"What was stated?","back":"The fact.","context":"The fact.","segmentIDs":[0]}]});
+            let (endpoint,server)=model_server(vec![lm_tags(),lm_answer(source),lm_tags(),lm_answer(json!({"claims":[{"text":"The fact.","itemIndices":[0]}]}))]);
+            let mut settings=provider_settings("lmstudio",&endpoint); settings.features.cards=true;
+            save_settings_fixture(root.path(),&settings);
+            summarize(root.path(),&directory).unwrap();
+            assert_eq!(server.join().unwrap().len(),4);
+            let saved=read(&directory.join("summary.json")).unwrap();
+            assert_eq!(saved["cards"].as_array().unwrap().len(),usize::from(generate_cards));
+            if generate_cards { assert_eq!(saved["cards"][0]["creationOrigin"],"ai"); }
+            let archives=fs::read_dir(directory.join("summary-history")).unwrap().map(|entry|entry.unwrap().path()).collect::<Vec<_>>();
+            assert_eq!(archives.len(),1);
+            assert_eq!(read(&archives[0]).unwrap(),previous);
+        }
+    }
+    #[test]
     fn summary_commit_rejects_edits_made_during_generation() {
         let temp=tempfile::tempdir().unwrap(); manual_note_fixture(temp.path(),"Fact",None,&[segment(0,"The fact.")]); let dir=temp.path().join("meetings/manual-meeting");
         atomic_json(&dir.join("summary.json"),&json!({"overview":"Previous","items":[],"cards":[],"generatedAt":1})).unwrap();
@@ -1916,7 +1998,8 @@ mod tests {
         manual_note_fixture(root.path(),"Скидка?",None,&[segment(0,"Скидку утвердили.")]);
         let directory=root.path().join("meetings/manual-meeting");
         let summary=directory.join("summary.json");
-        fs::write(&summary,b"previous summary bytes must survive").unwrap();
+        let previous=b"{ \"overview\": \"Previous summary\", \"items\": [], \"cards\": [], \"futureSummary\": { \"keep\": true } }\n";
+        fs::write(&summary,previous).unwrap();
         let replaced=directory.join("transcript.json");
         let replacement=json!({"segments":[segment(0,"Скидку не утвердили.")]});
         let expected_replacement=replacement.clone();
@@ -1929,9 +2012,10 @@ mod tests {
             }
         })));
         save_settings_fixture(root.path(),&provider_settings("lmstudio",&endpoint));
-        let result=summarize(root.path(),&directory); server.join().unwrap();
-        assert!(result.is_err(),"source regeneration must reject an obsolete summary even when IDs are reused");
-        assert_eq!(fs::read(&summary).unwrap(),b"previous summary bytes must survive");
+        let error=summarize(root.path(),&directory).unwrap_err().to_string();
+        assert_eq!(server.join().unwrap().len(),4,"source regeneration must occur during actual model generation");
+        assert!(error.contains("Транскрипция изменилась"),"{error}");
+        assert_eq!(fs::read(&summary).unwrap(),previous);
         assert_eq!(read(&directory.join("transcript.json")).unwrap(),expected_replacement);
     }
     #[test]
@@ -1940,7 +2024,8 @@ mod tests {
         manual_note_fixture(root.path(),"Итоги",None,&[segment(0,"В ноябре проведут ревью.")]);
         let directory=root.path().join("meetings/manual-meeting");
         let summary=directory.join("summary.json");
-        fs::write(&summary,b"previous summary bytes must survive").unwrap();
+        let previous=b"{ \"overview\": \"Previous summary\", \"items\": [], \"cards\": [], \"futureSummary\": { \"keep\": true } }\n";
+        fs::write(&summary,previous).unwrap();
         let meta_path=directory.join("meta.json");
         let (endpoint,server)=model_server_with_hook(vec![lm_tags(),lm_answer(json!({
             "facts":[{"kind":"decision","text":"В ноябре проведут ревью.","owner":"","due":"","segmentIDs":[0]}],
@@ -1952,9 +2037,11 @@ mod tests {
             }
         })));
         save_settings_fixture(root.path(),&provider_settings("lmstudio",&endpoint));
-        let error=summarize(root.path(),&directory).unwrap_err().to_string(); server.join().unwrap();
+        let error=summarize(root.path(),&directory).unwrap_err().to_string();
+        assert_eq!(server.join().unwrap().len(),4,"purpose must change during actual model generation");
         assert!(error.contains("задача встречи изменились"),"{error}");
-        assert_eq!(fs::read(&summary).unwrap(),b"previous summary bytes must survive");
+        assert_eq!(fs::read(&summary).unwrap(),previous);
+        assert_eq!(read(&directory.join("meta.json")).unwrap()["meetingPurpose"],"Новая цель встречи");
     }
 
     #[test]
