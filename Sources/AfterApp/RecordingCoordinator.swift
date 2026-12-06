@@ -28,6 +28,7 @@ extension AppStore {
             return
         }
         cancelKnowledgeRebuildGeneration()
+        cancelKnowledgeGraphGeneration()
         startingRecording = true
         setSemanticRecordingActivity(true)
         defer {

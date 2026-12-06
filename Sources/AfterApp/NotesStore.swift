@@ -88,11 +88,14 @@ final class NotesStore: ObservableObject {
     func context(for meetingID: String) -> MeetingContext {
         contextsByMeeting[meetingID] ?? MeetingContext(meetingID: meetingID)
     }
-    func reload() {
+    @discardableResult func reload() -> Bool {
         do {
-            let data = try RustBridge.shared.get().request(root: root, command: "notes-list")
-            workspace = try JSONDecoder().decode(NotesWorkspace.self, from: data)
-        } catch { self.error = error.localizedDescription }
+            workspace = try RustBridge.shared.get().request(root: root, command: "notes-list", as: NotesWorkspace.self)
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            return false
+        }
     }
     @discardableResult func save(_ note: CapturedNote) -> CapturedNote? {
         do {

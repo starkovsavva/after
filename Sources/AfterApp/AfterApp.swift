@@ -43,12 +43,9 @@ struct AfterApp: App {
                 }.keyboardShortcut("n")
             }
             CommandGroup(after: .newItem) {
-                if store.isFeatureEnabled(.assistant) {
-                    Button(L("Голосовое поручение…")) { store.presentVoice() }.keyboardShortcut("m", modifiers: [.command, .shift])
-                }
+                Button(L("Джарвис…")) { store.presentVoice() }.keyboardShortcut("k")
                 Button(L("Быстрая заметка…")) { store.quickCaptureAction?() }.keyboardShortcut("n", modifiers: [.command, .shift])
                 Button(L("Отметить важный момент")) { store.bookmarkAction?() }
-                Button(L("Поиск по библиотеке…")) { store.openGlobalSearch() }.keyboardShortcut("k")
             }
             CommandMenu(L("Встреча")) {
                 Button(L("Переименовать встречу…")) {
@@ -315,6 +312,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task {
                 do { try await SnapshotAgentNativeChecks.run(); NSApp.terminate(nil) }
                 catch { fputs("Native snapshot check failed: \(error)\n", stderr); exit(1) }
+            }
+            return
+        }
+        if ProcessInfo.processInfo.arguments.contains("--check-knowledge-page") {
+            Task {
+                do { try await KnowledgePageNativeChecks.run(); NSApp.terminate(nil) }
+                catch { fputs("Native knowledge page check failed: \(error)\n", stderr); exit(1) }
+            }
+            return
+        }
+        if ProcessInfo.processInfo.arguments.contains("--check-project-brief") {
+            Task {
+                do { try await ProjectBriefNativeChecks.run(); NSApp.terminate(nil) }
+                catch { fputs("Native project brief check failed: \(error)\n", stderr); exit(1) }
+            }
+            return
+        }
+        if ProcessInfo.processInfo.arguments.contains("--check-knowledge-graph") {
+            Task {
+                do { try await KnowledgeGraphNativeChecks.run(); NSApp.terminate(nil) }
+                catch { fputs("Native knowledge graph check failed: \(error)\n", stderr); exit(1) }
+            }
+            return
+        }
+        if ProcessInfo.processInfo.arguments.contains("--check-knowledge-graph-ai") {
+            Task {
+                do { try await KnowledgeGraphAINativeChecks.run(); NSApp.terminate(nil) }
+                catch { fputs("Native AI graph check failed: \(error)\n", stderr); exit(1) }
             }
             return
         }

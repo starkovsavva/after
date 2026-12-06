@@ -510,6 +510,10 @@ fn previous_questions(input: &Value) -> Result<Vec<String>> {
     Ok(result)
 }
 pub fn plan(root: &Path, input: &Value) -> Result<Value> {
+    if let Some(materials_only) = input.get("materialsOnly") {
+        ensure!(materials_only.is_boolean() && (materials_only != &true || input["questionOnly"] == true),
+            "Некорректная область вопроса");
+    }
     // The question phase receives an explicit folder scope only. Stale selected
     // object IDs are never opened or used as retrieval/permission context.
     let question_scope=json!({"folderID":input["folderID"]});
@@ -530,16 +534,16 @@ pub fn plan(root: &Path, input: &Value) -> Result<Value> {
         // Native re-reads calendar access only after classification finishes.
         // This path must not load selected objects, meeting excerpts or a
         // project-scoped task snapshot before the grounded answer call.
-        input["query"]
-            .as_str()
-            .context("Нет поисковой фразы вопроса")?;
+        ensure!(input["query"].is_string() || (input["materialsOnly"] == true && input["query"].is_array()),
+            "Нет поисковой фразы вопроса");
+        let previous = previous_questions(input)?;
         let answer = crate::knowledge::answer(
             root,
             &json!({
-                "text": text, "query": input["query"],
+                "text": text, "query": input["query"], "previousQuestions": previous,
                 "now": input["now"].as_f64().unwrap_or_else(now),
                 "timeZoneOffsetMinutes": input["timeZoneOffsetMinutes"].as_i64().unwrap_or(0),
-                "folderID":input["folderID"],
+                "folderID":input["folderID"], "materialsOnly":input["materialsOnly"],
                 "calendar": input["calendar"], "embeddingAPIKey": input["embeddingAPIKey"], "embeddingConfigFingerprint": input["embeddingConfigFingerprint"]
             }),
         )?;

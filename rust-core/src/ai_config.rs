@@ -35,6 +35,9 @@ impl FeatureResolver {
         Ok(Self { global: if root.join("settings.json").exists() { crate::storage::regular_json(&root.join("settings.json"))? } else { json!({}) },
             workspace:crate::folders::workspace_snapshot(root)? })
     }
+    pub(crate) fn workspace(&self) -> &crate::notes::NotesWorkspace {
+        &self.workspace
+    }
     pub(crate) fn folder_for(&self, source: &Value) -> Result<Option<String>> {
         let explicit=source["folderID"].as_str();
         let note=source["noteID"].as_str().or_else(||source["taskID"].as_str().and_then(|id|if id.starts_with("summary:"){None}else{Some(id.strip_prefix("manual:").unwrap_or(id))}));
@@ -59,6 +62,10 @@ impl FeatureResolver {
         serde_json::from_value(value).context("Некорректные настройки профиля папки")
     }
     pub(crate) fn features_for(&self, source: &Value) -> Result<AppFeatures> { Ok(self.settings_for(source)?.features) }
+    pub(crate) fn resolve_profile(self, source: &Value) -> Result<crate::folders::ProfileSnapshot> {
+        let folder = self.folder_for(source)?;
+        crate::folders::profile_from_snapshot(&self.workspace, folder.as_deref(), self.global)
+    }
     pub(crate) fn in_scope(&self, source: &Value, input: &Value) -> bool {
         input["folderID"].as_str().is_none_or(|folder|self.folder_for(source).is_ok_and(|id|id.as_deref()==Some(folder)))
     }

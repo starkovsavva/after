@@ -30,10 +30,14 @@ enum FeatureUINativeChecks {
         defer { main.close() }
         try await settle(main) { ids(main).contains("library.meetings") }
         try expect(ids(main).contains("library.inbox") && ids(main).contains("library.trash"), "Base notes and trash remain available")
-        for identifier in ["library.cards", "library.tasks", "library.calendar", "library.contexts", "library.knowledge", "voice.open"] {
+        for identifier in ["library.cards", "library.tasks", "library.calendar", "library.contexts", "library.knowledge"] {
             try expect(!ids(main).contains(identifier), "Disabled optional control leaked: " + identifier)
         }
-        print("PASS: default native sidebar shows meetings and notes without optional workflows")
+        try press(main, "voice.open")
+        try await settle(main) { ids(main).contains("voice-command-text") }
+        try press(main, "jarvis.close")
+        try await settle(main) { !app.voice.isPresented }
+        print("PASS: default native sidebar hides optional sections and Jarvis opens for local navigation")
 
         app.librarySection = "cards"
         try await settle(main) { ids(main).contains("features.openSettings") }
@@ -67,7 +71,7 @@ enum FeatureUINativeChecks {
         print("PASS: module changes preserve unsaved editor drafts until explicit save or discard")
 
         for feature in features { try press(settings, "features." + FeaturePresentation.identifier(feature)) }
-        try await settle(main) { !ids(main).contains("library.cards") && !ids(main).contains("library.tasks") && !ids(main).contains("voice.open") }
+        try await settle(main) { !ids(main).contains("library.cards") && !ids(main).contains("library.tasks") && ids(main).contains("voice.open") }
         // Snapshot revocation stays reachable independently of Tasks.
         try await settle(settings) { !ids(settings).contains("settings.semantic") && ids(settings).contains("settings.integrations") }
         let persisted: AppSettings? = app.read(root.appendingPathComponent("settings.json"))

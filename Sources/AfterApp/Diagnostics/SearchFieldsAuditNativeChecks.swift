@@ -141,10 +141,17 @@ enum SearchFieldsAuditNativeChecks {
             app.folderSelection = nil; app.librarySection = "meetings"; app.libraryFilter = "Пилот"
             try await audit.surface("meeting-title-filter", source: "Sources/AfterApp/MainView.swift", placeholder: L("Название встречи"),
                 width: 1260, height: 820, dark: dark, view: AnyView(MainView()))
-            app.libraryFilter = ""; app.searchQuery = ""; app.showingSearch = true
-            try await audit.surface("global-search", source: "Sources/AfterApp/SearchView.swift", placeholder: L("Слово или фраза"),
-                width: 760, height: 650, dark: dark, view: AnyView(SearchView()))
-            app.showingSearch = false
+            app.libraryFilter = ""
+            try await audit.surface("jarvis", source: "Sources/AfterApp/VoiceCommandPanel.swift",
+                placeholder: L("Найдите материал, задайте вопрос или откройте раздел"), width: 1040, height: 700,
+                dark: dark, view: AnyView(MainView()), prepare: { host in
+                    try await wait {
+                        host.view.layoutSubtreeIfNeeded()
+                        return NativeTabNavigation.contains("voice.open", in: host.view)
+                    }
+                    try NativeTabNavigation.press("voice.open", in: host.view)
+                })
+            app.voice.dismiss()
             try await audit.surface("notes-library", source: "Sources/AfterApp/NotesLibraryView.swift", placeholder: L("Поиск заметок"),
                 width: 1040, height: 760, dark: dark, view: AnyView(NotesLibraryView(notes: app.notes)))
             try await audit.surface("notes-inbox", source: "Sources/AfterApp/NotesViews.swift:NotesInboxView", placeholder: L("Поиск в заметках"),
@@ -156,8 +163,6 @@ enum SearchFieldsAuditNativeChecks {
                 width: 1040, height: 740, dark: dark, view: AnyView(TranscriptView()))
             try await audit.surface("cards", source: "Sources/AfterApp/CardsLibraryView.swift", placeholder: L("Найти карточку"),
                 width: 1040, height: 740, dark: dark, view: AnyView(CardsWorkspaceView()))
-            try await audit.surface("knowledge", source: "Sources/AfterApp/KnowledgeBaseView.swift", placeholder: L("Найти заметку или встречу"),
-                width: 1040, height: 760, dark: dark, view: AnyView(KnowledgeBaseView()))
             try await audit.surface("trash", source: "Sources/AfterApp/TrashView.swift", placeholder: L("Найти в Корзине"),
                 width: 960, height: 720, dark: dark, view: AnyView(TrashView()))
             for person in [false, true] {
@@ -186,8 +191,8 @@ enum SearchFieldsAuditNativeChecks {
                 width: 720, height: 760, dark: dark, view: AnyView(TaskSnapshotShareSheet(root: root, notes: app.notes, taskID: fixture.task.id)))
             try await captureProductPopovers(audit: audit, dark: dark)
         }
-        guard audit.captures.count == 40 else { throw AppError.message("Search audit did not capture every surface in both appearances") }
-        print("PASS: 20 real search surfaces captured in light/dark; manifest " + output.appendingPathComponent("manifest.json").path)
+        guard audit.captures.count == 38 else { throw AppError.message("Search audit did not capture every surface in both appearances") }
+        print("PASS: Jarvis and 18 local fields captured in light/dark; manifest " + output.appendingPathComponent("manifest.json").path)
     }
 
     private static func seed(root: URL) throws -> Fixture {
@@ -287,9 +292,9 @@ enum SearchFieldsAuditNativeChecks {
     }
     private static func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
     private static func title(_ name: String) -> String {
-        ["meeting-title-filter": "Фильтр встреч", "global-search": "Глобальный поиск", "notes-library": "Библиотека заметок",
+        ["meeting-title-filter": "Фильтр встреч", "jarvis": "Джарвис", "notes-library": "Библиотека заметок",
          "notes-inbox": "Входящие заметки", "tasks": "Задачи", "transcript": "Транскрипт", "cards": "Карточки",
-         "knowledge": "База знаний", "trash": "Корзина", "contexts-project": "Проекты", "contexts-person": "Люди",
+         "trash": "Корзина", "contexts-project": "Проекты", "contexts-person": "Люди",
          "knowledge-collection": "Заметки для подборки", "knowledge-links": "Связи заметки", "knowledge-rebuild": "Пересборка заметок",
          "task-attach-note": "Прикрепить заметку к задаче", "task-attach-transcript": "Прикрепить реплику к задаче",
          "folder-add-meeting": "Добавить встречу в папку", "agent-snapshot-notes": "Заметки для снимка агента",

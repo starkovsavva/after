@@ -56,7 +56,7 @@ fn validate(value: &Manifest) -> Result<()> {
                     .name
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                && names.insert(&wheel.name),
+                && names.insert(wheel.name.as_str()),
             "Invalid wheel name"
         );
         ensure!(
@@ -73,7 +73,7 @@ fn validate(value: &Manifest) -> Result<()> {
                     .filename
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b".+_-".contains(&b))
-                && files.insert(&wheel.filename),
+                && files.insert(wheel.filename.as_str()),
             "Invalid wheel filename"
         );
         ensure!(
@@ -91,7 +91,7 @@ fn validate(value: &Manifest) -> Result<()> {
     }
     for required in ["imageio-ffmpeg", "sherpa-onnx", "onnx-asr", "onnxruntime"] {
         ensure!(
-            names.contains(&required.to_owned()),
+            names.contains(required),
             "Missing required CPU package"
         );
     }

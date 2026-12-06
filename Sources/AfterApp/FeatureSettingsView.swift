@@ -118,7 +118,7 @@ enum FeaturePresentation {
         case .cards: "rectangle.on.rectangle"
         case .tasks: "checklist"
         case .calendar: "calendar"
-        case .assistant: "mic"
+        case .assistant: "sparkle"
         case .semanticSearch: "sparkle.magnifyingglass"
         case .knowledgeBase: "link"
         }
@@ -130,7 +130,7 @@ enum FeaturePresentation {
         case .calendar: L("События и подключение календарей macOS.")
         case .assistant: L("Вопросы по библиотеке и поручения текстом или голосом.")
         case .semanticSearch: L("Поиск по смыслу с отдельной моделью. Поиск по словам доступен всегда.")
-        case .knowledgeBase: L("Связи между заметками и переходы к связанным материалам.")
+        case .knowledgeBase: L("Заметки, встречи и подборки связанных материалов.")
         }
     }
 }

@@ -241,7 +241,18 @@ fn local_get(config:&LocalConfig,path:&str,timeout:u64) -> Result<Value> {
     local_response(config,client(true,timeout)?.get(config.url.join(path)?).send())?.json().context("Локальный сервер вернул некорректный список моделей")
 }
 fn local_post(config:&LocalConfig,path:&str,body:&Value,timeout:u64) -> Result<Value> {
-    local_response(config,client(true,timeout)?.post(config.url.join(path)?).json(body).send())?.json().context("Локальный сервер вернул некорректный ответ")
+    local_post_with_limit(config,path,body,timeout,None)
+}
+fn local_post_with_limit(config:&LocalConfig,path:&str,body:&Value,timeout:u64,max_bytes:Option<usize>) -> Result<Value> {
+    let response=local_response(config,client(true,timeout)?.post(config.url.join(path)?).json(body).send())?;
+    if let Some(max_bytes)=max_bytes {
+        let mut bytes=Vec::new();
+        response.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len()>max_bytes { bail!("Ответ локальной модели слишком большой."); }
+        serde_json::from_slice(&bytes).context("Локальный сервер вернул некорректный ответ")
+    } else {
+        response.json().context("Локальный сервер вернул некорректный ответ")
+    }
 }
 fn available_models(config:&LocalConfig) -> Result<Vec<String>> {
     let (data,field,id)=if config.provider==LocalProvider::LmStudio {
@@ -391,33 +402,44 @@ pub fn check_cloud(root:&Path)->Result<Value> {
 }
 
 pub(crate) fn generate(settings:&Settings,system:&str,prompt:&str,schema:&Value) -> Result<Value> {
-    let answer=if settings.mode=="cloud" {
+    if settings.mode=="cloud" {
         let config=cloud_config(settings)?;
         let key=std::env::var("POSLE_API_KEY").unwrap_or_default();
-        return cloud_generate(settings,&config,&key,system,prompt,schema,MAX_GENERATION_TOKENS,600);
-    } else if settings.mode=="local" {
-        let config=local_config(settings)?;
-        if system.len()+prompt.len()+schema.to_string().len()>20000 { bail!("Запрос слишком велик для локального контекста. Сократите фокус встречи."); }
-        let models=available_models(&config)?;
-        selected_model(&config,settings,&models)?;
-        let messages=json!([{"role":"system","content":system},{"role":"user","content":prompt}]);
-        if config.provider==LocalProvider::LmStudio {
-            let body=json!({"model":settings.local_model,"messages":messages,
-                "response_format":{"type":"json_schema","json_schema":{"name":"meeting_notes","strict":true,"schema":schema}},
-                "temperature":LOCAL_TEMPERATURE,"max_tokens":MAX_GENERATION_TOKENS,"stream":false});
-            let result=local_post(&config,"v1/chat/completions",&body,600)?;
-            let choice=result["choices"].as_array().and_then(|choices|choices.first()).context("LM Studio не вернул ответ модели")?;
-            if choice["finish_reason"]!="stop" { bail!("LM Studio не закончил ответ. Проверьте поддержку JSON Schema, размер контекста и выбранную модель."); }
-            choice["message"]["content"].as_str().context("LM Studio не вернул текст JSON")?.to_owned()
-        } else {
-            let body=json!({"model":settings.local_model,"messages":messages,
-                "format":schema,"stream":false,"think":false,"keep_alive":0,
-                "options":{"temperature":LOCAL_TEMPERATURE,"num_ctx":LOCAL_CONTEXT_TOKENS,"num_predict":MAX_GENERATION_TOKENS}});
-            let result=local_post(&config,"api/chat",&body,600)?;
-            if result["done_reason"]=="length" { bail!("Ответ не поместился. Выберите другую модель или сократите фокус."); }
-            result["message"]["content"].as_str().context("Нет ответа локальной модели")?.to_owned()
-        }
-    } else { bail!("Выберите локальный или облачный режим в настройках."); };
+        cloud_generate(settings,&config,&key,system,prompt,schema,MAX_GENERATION_TOKENS,600)
+    } else {
+        if settings.mode!="local" { bail!("Выберите локальный или облачный режим в настройках."); }
+        generate_local_checked(settings,system,prompt,schema,None,||Ok(()))
+    }
+}
+
+/// Discovery sends no source material. The caller can recheck permissions
+/// after discovery and immediately before the local inference request.
+pub(crate) fn generate_local_checked(settings:&Settings,system:&str,prompt:&str,schema:&Value,max_response_bytes:Option<usize>,
+    before_send:impl FnOnce()->Result<()>) -> Result<Value> {
+    if settings.mode!="local" { bail!("Выберите локальный ИИ для генерации связей графа."); }
+    let config=local_config(settings)?;
+    if system.len()+prompt.len()+schema.to_string().len()>20000 { bail!("Запрос слишком велик для локального контекста. Сократите фокус встречи."); }
+    let models=available_models(&config)?;
+    selected_model(&config,settings,&models)?;
+    let messages=json!([{"role":"system","content":system},{"role":"user","content":prompt}]);
+    let answer=if config.provider==LocalProvider::LmStudio {
+        let body=json!({"model":settings.local_model,"messages":messages,
+            "response_format":{"type":"json_schema","json_schema":{"name":"meeting_notes","strict":true,"schema":schema}},
+            "temperature":LOCAL_TEMPERATURE,"max_tokens":MAX_GENERATION_TOKENS,"stream":false});
+        before_send()?;
+        let result=local_post_with_limit(&config,"v1/chat/completions",&body,600,max_response_bytes)?;
+        let choice=result["choices"].as_array().and_then(|choices|choices.first()).context("LM Studio не вернул ответ модели")?;
+        if choice["finish_reason"]!="stop" { bail!("LM Studio не закончил ответ. Проверьте поддержку JSON Schema, размер контекста и выбранную модель."); }
+        choice["message"]["content"].as_str().context("LM Studio не вернул текст JSON")?.to_owned()
+    } else {
+        let body=json!({"model":settings.local_model,"messages":messages,
+            "format":schema,"stream":false,"think":false,"keep_alive":0,
+            "options":{"temperature":LOCAL_TEMPERATURE,"num_ctx":LOCAL_CONTEXT_TOKENS,"num_predict":MAX_GENERATION_TOKENS}});
+        before_send()?;
+        let result=local_post_with_limit(&config,"api/chat",&body,600,max_response_bytes)?;
+        if result["done_reason"]=="length" { bail!("Ответ не поместился. Выберите другую модель или сократите фокус."); }
+        result["message"]["content"].as_str().context("Нет ответа локальной модели")?.to_owned()
+    };
     serde_json::from_str(&answer).context("ИИ вернул ответ неподходящего формата. Транскрипция сохранена.")
 }
 
@@ -1329,7 +1351,7 @@ fn import_gguf_with_config(root:&Path,source:&Path,config:&LocalConfig) -> Resul
         }
     }
     // /show also rejects remote aliases even if someone replaced the manifest.
-    selected_model(config,&chosen,&[model.clone()])?;
+    selected_model(config,&chosen,std::slice::from_ref(&model))?;
     progress("GGUF подключён · повторная загрузка не нужна",1.0);
     Ok(json!({"model":model,"models":[model],"message":"GGUF подключён из имеющегося файла без скачивания. Исходный файл сохранён."}))
 }

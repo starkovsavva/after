@@ -12,13 +12,14 @@ final class BugReportController: NSObject, NSWindowDelegate {
     private(set) var session: BugReportSession?
     private let copyText: (String) -> Bool
     private var languageObserver: NSObjectProtocol?
+    private var focusAfterRestore = false
     init(copyText: @escaping (String) -> Bool = { text in
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents(); return pasteboard.setString(text, forType: .string)
     }) { self.copyText = copyText; super.init() }
 
     func present(settings: AppSettings, lastFailure: BackgroundJob? = nil) {
-        if let window { NSApp.activate(ignoringOtherApps: true); window.makeKeyAndOrderFront(nil); return }
+        if window != nil { revealWindow(); return }
         let session = BugReportSession(diagnostics: BugReportDiagnostics(settings: settings, lastFailure: lastFailure))
         self.session = session
         let view = BugReportView(session: session, copy: { [weak self] in self?.copyReport() }, save: { [weak self] in self?.save() }, close: { [weak self] in self?.window?.performClose(nil) })
@@ -29,13 +30,30 @@ final class BugReportController: NSObject, NSWindowDelegate {
         languageObserver = NotificationCenter.default.addObserver(forName: .posleUILanguageChanged, object: nil, queue: .main) { [weak window] _ in
             Task { @MainActor in window?.title = L("Сообщить об ошибке") }
         }
-        session.setReveal { [weak window] in
-            guard let window else { return }
-            NSApp.activate(ignoringOtherApps: true)
-            if window.isMiniaturized { window.deminiaturize(nil) }
-            window.makeKeyAndOrderFront(nil)
+        session.setReveal { [weak self] in self?.revealWindow() }
+        self.window = window; window.center(); revealWindow()
+    }
+    private func revealWindow() {
+        guard let window else { return }
+        if window.isMiniaturized {
+            focusAfterRestore = true
+            window.deminiaturize(nil)
+        } else {
+            focus(window)
         }
-        self.window = window; window.center(); NSApp.activate(ignoringOtherApps: true); window.makeKeyAndOrderFront(nil)
+    }
+    private func focus(_ window: NSWindow) {
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+    func windowDidDeminiaturize(_ notification: Notification) {
+        guard let restored = notification.object as? NSWindow, restored === window, focusAfterRestore else { return }
+        focusAfterRestore = false
+        // AppKit is still completing the Dock transition in this callback.
+        Task { @MainActor [weak self, weak restored] in
+            guard let self, let restored, restored === window, !restored.isMiniaturized else { return }
+            focus(restored)
+        }
     }
     func copyReport() {
         guard let session, session.draft.isValid else { return }
@@ -74,6 +92,7 @@ final class BugReportController: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         guard let closing = notification.object as? NSWindow, closing === window else { return }
         if let languageObserver { NotificationCenter.default.removeObserver(languageObserver) }; languageObserver = nil
+        focusAfterRestore = false
         session?.dispose(); session = nil; window = nil
     }
 }

@@ -111,6 +111,9 @@ private final class KnowledgeLinksController: ObservableObject {
             do {
                 let data = try await Self.request(root: root, command: command, arguments: input)
                 let mutation = try JSONDecoder().decode(KnowledgeLinkMutation.self, from: data)
+                if command != "kb-feedback-change" {
+                    NotificationCenter.default.post(name: .knowledgeLinksChanged, object: root)
+                }
                 guard current == generation, !Task.isCancelled else { return }
                 committed = true
                 lastOperationID = keepUndo ? mutation.operationID : nil

@@ -60,6 +60,16 @@ private struct AppSurface: ViewModifier {
 
 extension View {
     func appSurface(_ role: AppSurfaceRole) -> some View { modifier(AppSurface(role: role)) }
+
+    func appFloatingControls() -> some View {
+        appSurface(.floatingPanel)
+            .overlay {
+                RoundedRectangle(cornerRadius: AppSurfaceRole.floatingPanel.radius)
+                    .strokeBorder(Ink.line)
+                    .allowsHitTesting(false)
+            }
+            .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
+    }
 }
 
 /// Real interface structure using the same fonts, materials and semantic colors.

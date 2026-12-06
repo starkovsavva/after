@@ -91,6 +91,46 @@ enum ReleaseNotesNativeChecks {
             let text = change.textKey.lowercased()
             return text.contains("смыслов") || text.contains("по смыслу") || text.contains("свободн")
         }, "0.18.3 must not claim a semantic or freephrase filter")
+
+        let currentVersion = "0.19.0"
+        let currentRoot = try fixture("current-upgrade", [
+            "introSeen": true, "knownVersion": "0.18.3", "lastLaunchedVersion": "0.18.3"
+        ])
+        let current = GuidanceController(version: currentVersion)
+        current.configure(root: currentRoot, preview: false)
+        current.considerStartup(hasMeetings: true)
+        try expect(ReleaseNotesCatalog.latestVersion == currentVersion, "The release catalog must advertise 0.19.0 as its latest version")
+        try expect(current.presentation == .whatsNew && current.previousVersion == "0.18.3" && current.previousVersionIsExact,
+                   "The 0.19.0 upgrade must show What’s New from the exact installed 0.18.3 baseline")
+        let currentUpdates = current.featureGroups.flatMap(\.updates)
+        let expectedChanges: [String: Set<String>] = [
+            "knowledgeBase": ["knowledge.graph", "knowledge.collections-workspace"],
+            "assistant": ["assistant.library-answers"],
+            "projects": ["projects.meeting-brief"],
+            "cards": ["cards.example-stays-open"]
+        ]
+        for (featureID, expectedIDs) in expectedChanges {
+            let shownIDs = currentUpdates.first { $0.id == featureID }?.changes.map(\.id) ?? []
+            try expect(expectedIDs.isSubset(of: Set(shownIDs)), "0.19.0 must explain the shipped changes for " + featureID)
+        }
+        let currentChangeIDs = Set(currentUpdates.flatMap(\.changes).map(\.id))
+        let pastChangeIDs = ReleaseNotesCatalog.updates(from: "0.17.6.1", through: "0.18.3").flatMap(\.changes).map(\.id)
+        try expect(currentChangeIDs.isDisjoint(with: pastChangeIDs), "0.19.0 must exclude changes from already installed versions")
+        try expect(current.featureGroups.contains { $0.group == .disabled && $0.updates.contains { $0.id == "knowledgeBase" } },
+                   "Graph and Collections release notes must retain the Knowledge Base feature gate")
+        current.selectFeature("cards")
+        current.complete()
+        try expect(try preferences(currentRoot)["knownVersion"] as? String == currentVersion, "Closing What’s New must persist acceptance of 0.19.0")
+        let currentReopen = GuidanceController(version: currentVersion)
+        currentReopen.configure(root: currentRoot, preview: false)
+        currentReopen.considerStartup(hasMeetings: true)
+        try expect(currentReopen.presentation == nil, "An accepted 0.19.0 release must not open again on launch")
+        currentReopen.presentWhatsNew()
+        let reopenedChangeIDs = Set(currentReopen.featureGroups.flatMap(\.updates).flatMap(\.changes).map(\.id))
+        try expect(reopenedChangeIDs == currentChangeIDs && !currentReopen.isUnread("cards") && currentReopen.isUnread("knowledgeBase"),
+                   "Manual reopening must keep the same release changes and per-feature read state")
+        print("PASS: exact 0.18.3→0.19.0 upgrade shows only current changes, retains feature gating and read status, and announces once")
+
         let root = try fixture("upgrade", ["introSeen": true, "knownVersion": "0.17.6.4", "lastLaunchedVersion": "0.17.6.4"])
         for (name, history) in [("empty-prior-guide", ["knownVersion": "0.17.6.4"]),
                                 ("empty-prior-launch", ["lastLaunchedVersion": "0.17.6.4"])] {

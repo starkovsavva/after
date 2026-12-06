@@ -85,7 +85,16 @@ enum KnowledgeTopicsNativeChecks {
         guard let firstCollectionsTab = find("knowledge.section.collections", in: host), press(firstCollectionsTab) else {
             throw AppError.message("Collections tab unavailable")
         }
-        try await wait { host.layoutSubtreeIfNeeded(); window.displayIfNeeded(); return NativeTabNavigation.nodes(in:host).contains { $0.identifier == "knowledge.collection.create" && $0.enabled } }
+        try await wait {
+            host.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            return find("knowledge.collections.empty", in: host) != nil &&
+                find("knowledge.collections.navigator", in: host) != nil &&
+                NativeTabNavigation.nodes(in: host).contains { $0.identifier == "knowledge.collection.create" && $0.enabled }
+        }
+        guard find("knowledge.collection.detail", in: host) == nil else {
+            throw AppError.message("Empty Collections showed a saved collection detail")
+        }
+        try captureFrame(host, to: root.appendingPathComponent("knowledge-collections-empty.png"))
         guard let createCollection = find("knowledge.collection.create", in:host), press(createCollection) else {
             throw AppError.message("Cannot create a collection without suggested topics")
         }
@@ -103,7 +112,11 @@ enum KnowledgeTopicsNativeChecks {
         guard let manualConfirm = find("knowledge.collection.pick.confirm", in:manualSheet), press(manualConfirm) else {
             throw AppError.message("Cannot save a manual collection")
         }
-        try await wait { host.layoutSubtreeIfNeeded(); window.displayIfNeeded(); return find("knowledge.collection.note.orphan-note", in:host) != nil }
+        try await wait {
+            host.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            return find("knowledge.collection.detail", in: host) != nil &&
+                find("knowledge.collection.note.orphan-note", in: host) != nil
+        }
         for name in ["a","b","c","d"] {
             guard store.notes.save(CapturedNote(id:"topic-\(name)",
                 text:"Пилотный бюджет, условия договора и закупки", title:"Пилот \(name)")) != nil else {
@@ -111,18 +124,6 @@ enum KnowledgeTopicsNativeChecks {
             }
         }
         store.notes.reload(); store.librarySection = "knowledge"
-        let id = "knowledge.topic.note.topic-a"
-        try await wait { host.layoutSubtreeIfNeeded(); window.displayIfNeeded(); return find(id, in: host) != nil }
-        guard let settings = find("knowledge.topics.semantic-settings", in: host), press(settings),
-              store.showingSettings,
-              store.settingsSection == (store.isFeatureEnabled(.semanticSearch) ? "semantic" : "features") else {
-            throw AppError.message("Semantic setup did not open the appropriate settings")
-        }
-        store.showingSettings = false
-        store.isRecording = true
-        try await wait { host.layoutSubtreeIfNeeded(); window.displayIfNeeded(); return find("knowledge.topics.paused", in: host) != nil }
-        store.isRecording = false
-        try await wait { host.layoutSubtreeIfNeeded(); window.displayIfNeeded(); return find(id, in: host) != nil }
         let bridge=try RustBridge.shared.get()
         func dictionary(_ data: Data) throws -> [String:Any] {
             guard let object=try JSONSerialization.jsonObject(with:data) as? [String:Any] else {
@@ -130,27 +131,81 @@ enum KnowledgeTopicsNativeChecks {
             }
             return object
         }
-        let snapshot=try dictionary(bridge.request(root:root, command:"kb-snapshot"))
-        let topicData=try dictionary(bridge.request(root:root, command:"kb-topics",arguments:[
-            "expectedWorkspaceRevision":snapshot["workspaceRevision"]!,"expectedKBRevision":snapshot["kbRevision"]!]))
-        guard let rows=topicData["topics"] as? [[String:Any]], let topicID=rows.first?["id"] as? String else {
-            throw AppError.message("Missing suggested topic")
+        func topics() throws -> [String: Any] {
+            let snapshot = try dictionary(bridge.request(root: root, command: "kb-snapshot"))
+            return try dictionary(bridge.request(root: root, command: "kb-topics", arguments: [
+                "expectedWorkspaceRevision": snapshot["workspaceRevision"]!,
+                "expectedKBRevision": snapshot["kbRevision"]!
+            ]))
         }
-        let saveID="knowledge.topic.save.\(topicID)"
-        try await wait { host.layoutSubtreeIfNeeded(); window.displayIfNeeded(); return find(saveID,in:host) != nil }
-        guard let save=find(saveID,in:host),press(save) else {throw AppError.message("Cannot save a topic")}
-        try await wait { host.layoutSubtreeIfNeeded(); window.displayIfNeeded(); return find("knowledge.collections.heading",in:host) != nil }
-        guard find("knowledge.collection.note.topic-a",in:host) != nil else {throw AppError.message("Saved collection did not show its note")}
-        let after=try dictionary(bridge.request(root:root,command:"kb-snapshot"))
-        let collected=try dictionary(bridge.request(root:root,command:"kb-topics",arguments:[
-            "expectedWorkspaceRevision":after["workspaceRevision"]!,"expectedKBRevision":after["kbRevision"]!]))
-        guard (collected["collections"] as? [[String:Any]])?.contains(where: { $0["name"] as? String == "Маяк — подборка" }) == true else {
+        func suggestedTopicID(in response: [String: Any], containing noteID: String) throws -> String {
+            let row = (response["topics"] as? [[String: Any]])?.first { topic in
+                (topic["sources"] as? [[String: Any]])?.contains { $0["noteID"] as? String == noteID } == true
+            }
+            guard let id = row?["id"] as? String else { throw AppError.message("Missing suggested topic containing " + noteID) }
+            return id
+        }
+        func pressWhenReady(_ id: String, in view: NSView) async throws {
+            try await wait {
+                view.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+                return NativeTabNavigation.nodes(in: view).contains { $0.identifier == id && $0.enabled }
+            }
+            try NativeTabNavigation.press(id, in: view)
+        }
+        let suggestionsID = "knowledge.collections.suggestions"
+        let candidateNoteID = "knowledge.topic.note.topic-a"
+        let savedNoteID = "knowledge.collection.note.topic-a"
+        let orphanMemberID = "knowledge.collection.note.orphan-note"
+        try await pressWhenReady(suggestionsID, in: host)
+        try await pressWhenReady("knowledge.topics.settings", in: host)
+        guard find("knowledge.suggestions.heading", in: host) != nil,
+              find(orphanMemberID, in: host) == nil,
+              store.showingSettings,
+              store.settingsSection == (store.isFeatureEnabled(.semanticSearch) ? "semantic" : "features") else {
+            throw AppError.message("Suggestions did not focus the suggestions pane or open the appropriate semantic settings")
+        }
+        store.showingSettings = false
+        store.isRecording = true
+        try await wait { host.layoutSubtreeIfNeeded(); window.displayIfNeeded(); return find("knowledge.topics.paused", in: host) != nil }
+        store.isRecording = false
+        let topicID = try suggestedTopicID(in: topics(), containing: "topic-a")
+        let openTopicID = "knowledge.topic.open." + topicID
+        let saveID = "knowledge.topic.save." + topicID
+        let duplicateID = "knowledge.topic.duplicate." + topicID
+        try await pressWhenReady(openTopicID, in: host)
+        try await wait { host.layoutSubtreeIfNeeded(); window.displayIfNeeded(); return find(candidateNoteID, in: host) != nil }
+        try await pressWhenReady(saveID, in: host)
+        try await wait {
+            host.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            return find("knowledge.collection.detail", in: host) != nil && find(savedNoteID, in: host) != nil
+        }
+        let collected = try topics()
+        guard let collections = collected["collections"] as? [[String: Any]],
+              let manualID = collections.first(where: { $0["name"] as? String == "Маяк — подборка" })?["id"] as? String else {
             throw AppError.message("Manual collection did not preserve its chosen name")
         }
-        guard let collections=collected["collections"] as? [[String:Any]],let collectionID=collections.first(where: { value in
+        guard let collectionID=collections.first(where: { value in
                 (value["sources"] as? [[String:Any]])?.contains { $0["noteID"] as? String == "topic-a" } == true
             })?["id"] as? String else {
             throw AppError.message("Missing saved collection")
+        }
+        let manualRowID = "knowledge.collection.open." + manualID
+        let savedRowID = "knowledge.collection.open." + collectionID
+        try await pressWhenReady(manualRowID, in: host)
+        try await wait {
+            host.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            return find(orphanMemberID, in: host) != nil && find(savedNoteID, in: host) == nil
+        }
+        try await pressWhenReady(suggestionsID, in: host)
+        try await wait { host.layoutSubtreeIfNeeded(); window.displayIfNeeded(); return find(duplicateID, in: host) != nil }
+        guard find(candidateNoteID, in: host) == nil, find(saveID, in: host) == nil, find(orphanMemberID, in: host) == nil else {
+            throw AppError.message("An identical suggestion still showed duplicate members or a duplicate save action")
+        }
+        try await pressWhenReady(duplicateID, in: host)
+        try await wait {
+            host.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            return find(savedNoteID, in: host) != nil && find(orphanMemberID, in: host) == nil &&
+                find("knowledge.suggestions.heading", in: host) == nil
         }
         let addID="knowledge.collection.add.\(collectionID)"
         guard let add=find(addID,in:host),press(add) else {throw AppError.message("Cannot add notes to collection")}
@@ -175,39 +230,84 @@ enum KnowledgeTopicsNativeChecks {
             // Wait for this add to finish and its exact collection to refresh.
             return window.attachedSheet == nil && NativeTabNavigation.nodes(in: host).contains {
                 $0.identifier == removeID && $0.enabled
-            }
+            } && find(orphanMemberID, in: host) != nil
         }
-        let addedSnapshot = try dictionary(bridge.request(root: root, command: "kb-snapshot"))
-        let addedTopics = try dictionary(bridge.request(root: root, command: "kb-topics", arguments: [
-            "expectedWorkspaceRevision": addedSnapshot["workspaceRevision"]!, "expectedKBRevision": addedSnapshot["kbRevision"]!]))
+        let addedTopics = try topics()
         guard (addedTopics["collections"] as? [[String: Any]])?.contains(where: { value in
             value["id"] as? String == collectionID &&
             (value["sources"] as? [[String: Any]])?.contains(where: { $0["noteID"] as? String == "orphan-note" }) == true
         }) == true else { throw AppError.message("Adding the note did not commit to the intended collection") }
-        guard let remove=find(removeID,in:host),press(remove) else {throw AppError.message("Cannot remove note from collection")}
+        try await pressWhenReady(suggestionsID, in: host)
+        try await pressWhenReady(openTopicID, in: host)
         try await wait {
             host.layoutSubtreeIfNeeded(); window.displayIfNeeded()
-            return find("knowledge.collections.heading",in:host) != nil && find(removeID,in:host) == nil
+            return find(candidateNoteID, in: host) != nil && find(duplicateID, in: host) == nil
         }
-        guard let materialsTab = find("knowledge.section.materials", in:host), press(materialsTab) else { throw AppError.message("Materials tab unavailable") }
-        try edit(window,placeholder:L("Найти заметку или встречу"),text:"маяк")
-        try await wait { host.layoutSubtreeIfNeeded(); window.displayIfNeeded(); return find("knowledge.material.note:orphan-note",in:host) != nil }
-        guard let orphan=find("knowledge.material.note:orphan-note",in:host),press(orphan),store.notes.selectedNoteID=="orphan-note" else {
-            throw AppError.message("Search did not open the ungrouped note")
+        try await pressWhenReady(savedRowID, in: host)
+        try await pressWhenReady(removeID, in: host)
+        try await wait {
+            host.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            return find(savedNoteID, in: host) != nil && find(orphanMemberID, in: host) == nil
         }
-        try edit(window,placeholder:L("Найти заметку или встречу"),text:"")
-        guard let collectionsTab = find("knowledge.section.collections", in:host), press(collectionsTab) else { throw AppError.message("Collections tab unavailable") }
-        try await wait { host.layoutSubtreeIfNeeded(); window.displayIfNeeded(); return find(id,in:host) != nil }
-        guard let control = find(id, in: host), press(control) else { throw AppError.message("Topic source cannot be opened") }
-        guard store.librarySection == "inbox", store.notes.selectedNoteID == "topic-a" else {
-            throw AppError.message("Topic did not open its exact note")
-        }
-        if let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
-            host.cacheDisplay(in: host.bounds, to: bitmap)
-            if let png = bitmap.representation(using: .png, properties: [:]) {
-                try png.write(to: root.appendingPathComponent("knowledge-topics.png"))
+        func setCollectionHidden(_ hidden: Bool) throws {
+            let current = try topics()
+            guard let revision = (current["collections"] as? [[String: Any]])?
+                .first(where: { $0["id"] as? String == collectionID })?["revision"],
+                  let workspaceRevision = current["workspaceRevision"], let kbRevision = current["kbRevision"] else {
+                throw AppError.message("Saved collection revision unavailable")
             }
+            _ = try bridge.request(root: root, command: "kb-collection-change", arguments: [
+                "action": hidden ? "hide" : "unhide", "collectionID": collectionID, "expectedRevision": revision,
+                "expectedWorkspaceRevision": workspaceRevision, "expectedKBRevision": kbRevision,
+                "operationID": UUID().uuidString.lowercased()
+            ])
         }
+        try setCollectionHidden(true)
+        try await pressWhenReady("knowledge.topics.refresh", in: host)
+        let hiddenToggleID = "knowledge.collections.show-hidden"
+        try await wait {
+            host.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            return find(hiddenToggleID, in: host) != nil && find(savedRowID, in: host) == nil &&
+                find(orphanMemberID, in: host) != nil
+        }
+        try await pressWhenReady(suggestionsID, in: host)
+        try await wait {
+            host.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            return find("knowledge.suggestions.heading", in: host) != nil
+        }
+        guard find(duplicateID, in: host) == nil, find(openTopicID, in: host) == nil, find(saveID, in: host) == nil else {
+            throw AppError.message("A hidden exact match resurfaced in Suggestions")
+        }
+        try await pressWhenReady(hiddenToggleID, in: host)
+        try await pressWhenReady(duplicateID, in: host)
+        try await wait {
+            host.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            return find(savedNoteID, in: host) != nil && find(orphanMemberID, in: host) == nil
+        }
+        try await pressWhenReady(hiddenToggleID, in: host)
+        try await wait {
+            host.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            return find(savedRowID, in: host) == nil && find(orphanMemberID, in: host) != nil
+        }
+        try setCollectionHidden(false)
+        try await pressWhenReady("knowledge.topics.refresh", in: host)
+        try await pressWhenReady(suggestionsID, in: host)
+        try await wait { host.layoutSubtreeIfNeeded(); window.displayIfNeeded(); return find(duplicateID, in: host) != nil }
+        guard let materialsTab = find("knowledge.section.materials", in:host), press(materialsTab) else { throw AppError.message("Materials tab unavailable") }
+        try await wait {
+            host.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            return find("knowledge.material.note:orphan-note", in: host) != nil
+        }
+        guard find("knowledge.input", in: host) == nil, find("knowledge.section.ask", in: host) == nil else {
+            throw AppError.message("The materials tab still exposes a separate Search or Ask control")
+        }
+        guard let collectionsTab = find("knowledge.section.collections", in:host), press(collectionsTab) else { throw AppError.message("Collections tab unavailable") }
+        try await pressWhenReady(suggestionsID, in: host)
+        try await pressWhenReady(duplicateID, in: host)
+        try await wait { host.layoutSubtreeIfNeeded(); window.displayIfNeeded(); return find(savedNoteID, in: host) != nil }
+        try captureFrame(host, to: root.appendingPathComponent("knowledge-topics.png"))
+        try await pressWhenReady(savedNoteID, in: host)
+        try await wait { store.librarySection == "inbox" && store.notes.selectedNoteID == "topic-a" }
         let meetingDirectory=root.appendingPathComponent("meetings/topic-meeting")
         try FileManager.default.createDirectory(at:meetingDirectory,withIntermediateDirectories:true)
         var topicMeeting=Meeting(title:"Пилот встречи",source:"audio.mp3",status:"ready")
@@ -224,32 +324,38 @@ enum KnowledgeTopicsNativeChecks {
             text:"Пилотный бюджет, условия договора и закупки")],warnings:[],model:"fixture"),
             secondDirectory.appendingPathComponent("transcript.json"))
         guard KnowledgeMaterialPresentation.metadata(topicMeeting) != KnowledgeMaterialPresentation.metadata(later),
-              KnowledgeMaterialPresentation.topicTitle(terms:["able", "access", "actual"], semantic:false) == L("Связанные материалы") else {
+              KnowledgeMaterialPresentation.suggestionTitle(terms: []) == L("Связанные материалы"),
+              KnowledgeMaterialPresentation.suggestionTitle(terms: ["бюджет", "пилот"]) == "Бюджет · пилот" else {
             throw AppError.message("Identical meeting titles or keyword topics have ambiguous labels")
         }
         store.reloadLibrary()
-        // This component is a section of the scrolling knowledge page. Use
-        // the same outer scrolling container in its isolated navigation check.
-        let mixed=NSHostingView(rootView:ScrollView {
-            KnowledgeMixedTopicsView(query:"").environmentObject(store).padding(20)
-        }.background(Ink.paper))
-        mixed.sizingOptions=[];mixed.frame=NSRect(x:0,y:0,width:720,height:600)
-        window.makeFirstResponder(nil); window.setContentSize(mixed.frame.size); window.contentView=mixed
-        let mixedSource="knowledge.mixed.source.meeting:topic-meeting"
-        do {
-            try await wait {mixed.layoutSubtreeIfNeeded();window.displayIfNeeded();return find(mixedSource,in:mixed) != nil}
-        } catch {
-            try? captureFrame(mixed,to:root.appendingPathComponent("knowledge-mixed-failure.png"))
-            let identifiers=NativeTabNavigation.nodes(in:mixed).compactMap(\.identifier).sorted().joined(separator:", ")
-            throw AppError.message("Mixed topic row unavailable: " + identifiers)
+        let mixedResult = try JSONDecoder().decode(MixedTopicResult.self, from: bridge.request(
+            root: root, command: "kb-mixed-topics", arguments: ["requestID": UUID().uuidString.lowercased(), "offset": 0]
+        ))
+        guard let mixedTopicID = mixedResult.topics.first(where: { topic in
+            topic.sources.contains { $0.meetingID == "topic-meeting" }
+        })?.id else { throw AppError.message("Mixed fixture did not produce the expected meeting suggestion") }
+        store.librarySection = "knowledge"
+        try await pressWhenReady(suggestionsID, in: host)
+        try await pressWhenReady("knowledge.mixed.topic." + mixedTopicID, in: host)
+        try await pressWhenReady("knowledge.mixed.source.meeting:topic-meeting", in: host)
+        try await wait { store.selection == "topic-meeting" && store.tab == "transcript" }
+        guard store.librarySection == "meetings" else {
+            throw AppError.message("Mixed topic did not open its exact meeting")
         }
-        guard let meetingButton=find(mixedSource,in:mixed),press(meetingButton) else {throw AppError.message("Mixed topic meeting button missing")}
-        try await wait {store.selection=="topic-meeting" && store.tab=="transcript"}
-        guard store.librarySection=="meetings" else {throw AppError.message("Mixed topic did not open its exact meeting")}
-        // Populate enough independent themes and long titles to exceed the
-        // supported main window height. The page must have one scroll owner.
+        try await pressWhenReady("knowledge.section.materials", in: host)
+        try await wait {
+            host.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            return find("knowledge.suggestions.heading", in: host) == nil
+        }
+        window.contentView = nil
+        // Long titles and multiple suggestions exercise the independent detail pane.
         for (group, text) in [("music", "Оркестр репетиция симфония скрипка дирижёр"),
-                              ("space", "Телескоп орбита спутник галактика космонавт")] {
+                              ("space", "Телескоп орбита спутник галактика космонавт"),
+                              ("cooking", "Карамель рецепт десерт пекарня конфета"),
+                              ("weather", "Циклон прогноз осадки метеостанция ураган"),
+                              ("fashion", "Хлопок вышивка фурнитура выкройка рукав"),
+                              ("hiking", "Перевал поход палатка тропа альпинизм")] {
             for number in 1...4 {
                 guard store.notes.save(CapturedNote(id:"layout-\(group)-\(number)", text:text,
                     createdAt: topicMeeting.createdAt - 3600, updatedAt: topicMeeting.createdAt - 3600,
@@ -259,6 +365,11 @@ enum KnowledgeTopicsNativeChecks {
             }
         }
         store.notes.reload(); store.librarySection = "knowledge"
+        let layoutTopics = try topics()
+        let musicTopicID = try suggestedTopicID(in: layoutTopics, containing: "layout-music-4")
+        let spaceTopicID = try suggestedTopicID(in: layoutTopics, containing: "layout-space-4")
+        let musicSourceID = "knowledge.topic.note.layout-music-4"
+        let spaceSourceID = "knowledge.topic.note.layout-space-4"
         let originalLanguage = UILocalization.shared.language
         let originalLanguageOverride = ProcessInfo.processInfo.environment["POSLE_UI_LANGUAGE"]
         defer {
@@ -274,6 +385,7 @@ enum KnowledgeTopicsNativeChecks {
                   L("База знаний") == (language == .ru ? "База знаний" : "Knowledge base") else {
                 throw AppError.message("Could not resolve fixture language")
             }
+            store.knowledgeSection = "materials"
             let main = NSHostingView(rootView: LocalizedInterfaceRoot(content: MainView().environmentObject(store).background(Ink.paper)))
             main.sizingOptions = []; main.frame = NSRect(x:0,y:0,width:1040,height:700)
             window.makeFirstResponder(nil); window.setContentSize(main.frame.size); window.contentView = main
@@ -292,44 +404,91 @@ enum KnowledgeTopicsNativeChecks {
             try await wait {
                 main.layoutSubtreeIfNeeded(); window.displayIfNeeded()
                 return NativeTabNavigation.isSelected("knowledge.section.collections", in:main) &&
-                    find(mixedSource,in:main) != nil && descendants(main, as:NSScrollView.self).contains {
-                    $0.frame.width > 400 && ($0.documentView?.frame.height ?? 0) > $0.contentSize.height + 100
-                }
+                    find("knowledge.collections.navigator", in: main) != nil &&
+                    find("knowledge.collection.detail", in: main) != nil &&
+                    find("knowledge.collection.detail-scroll", in: main) != nil
             }
-            guard let refresh = find("knowledge.topics.refresh", in:main), press(refresh) else {
-                throw AppError.message("Page refresh is unavailable")
-            }
-            try await wait { main.layoutSubtreeIfNeeded(); window.displayIfNeeded(); return find(mixedSource,in:main) != nil && find("knowledge.topic.note.topic-a",in:main) != nil }
-            let scrolls = descendants(main, as:NSScrollView.self).filter { $0.frame.width > 400 }
-            guard scrolls.count == 1, let scroll = scrolls.first, let document = scroll.documentView else {
-                throw AppError.message("Knowledge sections must share one vertically scrollable page at 1040×700")
+            let controls = NativeTabNavigation.nodes(in: main)
+            let createFrame = controls.first { $0.identifier == "knowledge.collection.create" }?.frame
+            let addFrame = controls.first { $0.identifier == "knowledge.collection.add." + collectionID }?.frame
+            let menuFrame = controls.first { $0.identifier == "knowledge.collection.actions." + collectionID }?.frame
+            guard let createFrame, let addFrame, let menuFrame,
+                  !createFrame.isEmpty, !addFrame.isEmpty, !menuFrame.isEmpty,
+                  abs(createFrame.maxY - addFrame.maxY) <= 2,
+                  abs(addFrame.midY - menuFrame.midY) <= 2,
+                  addFrame.maxX <= menuFrame.minX else {
+                throw AppError.message("Collection header buttons do not align in " + language.rawValue)
             }
             try captureFrame(main, to:root.appendingPathComponent("knowledge-full\(suffix).png"))
-            let expected:Set<String> = ["knowledge.collection.note.topic-a", "knowledge.topic.note.topic-a",
-                "knowledge.topic.note.layout-space-4", "knowledge.topic.note.layout-music-4", mixedSource]
-            var reached=Set<String>()
-            let bottom=max(0,document.bounds.height-scroll.contentSize.height)
-            let step=max(1,scroll.contentSize.height/2)
-            for offset in stride(from:CGFloat.zero, through:bottom+step, by:step) {
-                document.scroll(NSPoint(x:0,y:min(offset,bottom)))
-                try await Task.sleep(for:.milliseconds(80))
-                main.layoutSubtreeIfNeeded(); window.displayIfNeeded()
-                let visible=window.convertToScreen(scroll.contentView.convert(scroll.contentView.bounds,to:nil))
-                for node in NativeTabNavigation.nodes(in:main) {
-                    if let id=node.identifier, expected.contains(id), let frame=node.frame, !frame.isEmpty,
-                       frame.intersects(visible) {reached.insert(id)}
+            try await pressWhenReady(suggestionsID, in: main)
+            do {
+                try await wait {
+                    main.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+                    return find("knowledge.suggestions.heading", in: main) != nil &&
+                        find("knowledge.mixed.topic." + mixedTopicID, in: main) != nil &&
+                        find(savedRowID, in: main) != nil && find(manualRowID, in: main) != nil
                 }
+            } catch {
+                try? captureFrame(main, to:root.appendingPathComponent("knowledge-suggestions-failure\(suffix).png"))
+                throw error
+            }
+            try captureFrame(main, to:root.appendingPathComponent("knowledge-suggestions\(suffix).png"))
+            guard let navigatorRow = NativeTabNavigation.nodes(in: main).first(where: { $0.identifier == suggestionsID }),
+                  let navigatorFrame = navigatorRow.frame, !navigatorFrame.isEmpty,
+                  let scroll = descendants(main, as: NSScrollView.self).first(where: {
+                      let frame = window.convertToScreen($0.contentView.convert($0.contentView.bounds, to: nil))
+                      return frame.minX > navigatorFrame.midX && frame.width > 350
+                  }), let document = scroll.documentView else {
+                throw AppError.message("Suggestions have no scrollable detail pane beside the fixed navigator at 1040×700")
+            }
+            func reveal(_ row: String) async throws {
+                document.scroll(.zero)
+                for _ in 0..<18 {
+                    try await Task.sleep(for: .milliseconds(80))
+                    main.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+                    let clip = scroll.contentView
+                    let viewport = window.convertToScreen(clip.convert(clip.bounds, to: nil))
+                    if let frame = NativeTabNavigation.nodes(in: main).first(where: { $0.identifier == row })?.frame,
+                       !frame.isEmpty, viewport.contains(NSPoint(x: frame.midX, y: frame.midY)) { return }
+                    let next = min(clip.bounds.minY + scroll.contentSize.height / 2,
+                                   document.bounds.height - scroll.contentSize.height)
+                    guard next > clip.bounds.minY else { break }
+                    document.scroll(NSPoint(x: 0, y: next))
+                }
+                throw AppError.message("The detail pane could not scroll to " + row)
+            }
+            let musicRowID = "knowledge.topic.open." + musicTopicID
+            let spaceRowID = "knowledge.topic.open." + spaceTopicID
+            try await reveal(musicRowID)
+            try await pressWhenReady(musicRowID, in: main)
+            try await reveal(musicSourceID)
+            try await reveal(spaceRowID)
+            try await pressWhenReady(spaceRowID, in: main)
+            try await reveal(musicRowID)
+            guard find(musicSourceID, in: main) == nil else {
+                throw AppError.message("Two note suggestions remained expanded")
+            }
+            try await reveal(spaceSourceID)
+            let endFrame = NativeTabNavigation.nodes(in: main).first(where: { $0.identifier == suggestionsID })?.frame
+            guard scroll.contentView.bounds.minY > 0, let endFrame,
+                  abs(endFrame.midX - navigatorFrame.midX) < 1, abs(endFrame.midY - navigatorFrame.midY) < 1 else {
+                throw AppError.message("Scrolling Suggestions did not reach the long note while keeping the navigator fixed")
             }
             try captureFrame(main, to:root.appendingPathComponent("knowledge-full-bottom\(suffix).png"))
-            guard scroll.contentView.bounds.minY > 0, reached == expected else {
-                throw AppError.message("Knowledge rows could not be reached by scrolling: " + expected.subtracting(reached).sorted().joined(separator:", "))
+            try await pressWhenReady("knowledge.section.materials", in: main)
+            try await wait {
+                main.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+                return find("knowledge.suggestions.heading", in: main) == nil
             }
         }
         print("PASS: empty library creates a note or opens recording setup; ungrouped materials open and form a manual collection")
         print("PASS: one refresh action, readable keyword titles, and dates distinguish equal meeting titles")
-        print("PASS: one scrolling knowledge page reaches its lower sections at 1040×700 in Russian and English")
+        print("PASS: fixed collection navigator and independently scrolling suggestions at 1040×700 in Russian and English")
         print("PASS: mixed topics include published meetings and open their validated transcript")
-        print("PASS: topics save a collection, add and remove notes without deleting them, and search ungrouped notes")
+        print("PASS: focused saved collections, hidden toggle, exact note links, and identical suggestions open the saved collection")
+        // Keep the isolated lifecycle controller as the only reader of this fixture's topic index.
+        window.orderOut(nil)
+        window.contentView = nil
         try await mixedNavigationLifecycle(store: store)
         try await KnowledgeRebuildNativeChecks.run(store: store)
         try await KnowledgeCollectionPickerNativeChecks.run(store: store)

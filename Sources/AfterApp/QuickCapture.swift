@@ -31,7 +31,7 @@ final class QuickCaptureController: NSObject, NSWindowDelegate {
         capture.target = self; menu.addItem(capture)
         let mark = NSMenuItem(title: L("Отметить важный момент"), action: #selector(markFromMenu), keyEquivalent: "")
         mark.target = self; menu.addItem(mark)
-        let voice = NSMenuItem(title: L("Голосовое поручение…"), action: #selector(voiceFromMenu), keyEquivalent: "")
+        let voice = NSMenuItem(title: L("Джарвис…"), action: #selector(voiceFromMenu), keyEquivalent: "")
         voice.target = self; voice.isHidden = store?.isFeatureEnabled(.assistant) != true; menu.addItem(voice)
         menu.addItem(.separator())
         let library = NSMenuItem(title: L("Открыть After"), action: #selector(openMain), keyEquivalent: "")
@@ -68,7 +68,7 @@ final class QuickCaptureController: NSObject, NSWindowDelegate {
             switch item.action {
             case #selector(showFromMenu): item.title = L("Быстрая заметка…")
             case #selector(markFromMenu): item.title = L("Отметить важный момент")
-            case #selector(voiceFromMenu): item.title = L("Голосовое поручение…")
+            case #selector(voiceFromMenu): item.title = L("Джарвис…")
             case #selector(openMain): item.title = L("Открыть After")
             default: break
             }
@@ -86,7 +86,7 @@ final class QuickCaptureController: NSObject, NSWindowDelegate {
         if store.settings.bookmarkShortcutEnabled { bindings.append(.init(action: .bookmark, key: .controlOptionB)) }
         let failed = shortcuts.configure(bindings)
         if failed.contains(.quickCapture) { store.notes.hotkeyNotice = L("Сочетание быстрой заметки занято. Выберите другое в настройках или используйте строку меню.") }
-        if failed.contains(.voice) { store.notes.hotkeyNotice = L("Сочетание ⌃⌥M занято. Поручение можно открыть кнопкой микрофона.") }
+        if failed.contains(.voice) { store.notes.hotkeyNotice = L("Сочетание ⌃⌥M занято. Джарвиса можно открыть по ⌘K.") }
         if failed.contains(.bookmark) { store.notes.hotkeyNotice = L("Сочетание ⌃⌥B занято. Отметить момент можно кнопкой во время записи.") }
     }
     func show() {

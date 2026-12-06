@@ -19,7 +19,7 @@ struct CardsWorkspaceView: View {
     @State private var mode = "study"
     @State private var deck = ""
     @State private var picked: String?
-    @State private var flipped = false
+    @State private var answerCardID: String?
     @State private var editor: CardEditorRequest?
     @State private var deleting: LibraryCardEntry?
     @State private var showingMeetings = false
@@ -70,33 +70,39 @@ struct CardsWorkspaceView: View {
                 else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 18) {
-                            if let entry = current { cardDetail(entry, showingAnswer: flipped) }
+                            if let entry = current { cardDetail(entry, showingAnswer: answerCardID == entry.id) }
                             else { empty }
                         }.appContentLayout()
                     }
                 }
                 if mode == "study", !filtersBusy, let entry = current {
-                    StudyReviewBar(flipped: $flipped, enabled: !workspace.saving && !entry.suspended, review: entry.review, rate: { value in
-                        Task { await workspace.rate(root: app.root, entry: entry, rating: value, meetingID: meetingID); flipped = false; picked = nil; app.refreshResults(entry.meeting.id) }
+                    StudyReviewBar(flipped: answerDisclosure(for: entry), enabled: !workspace.saving && !entry.suspended, review: entry.review, rate: { value in
+                        Task { await workspace.rate(root: app.root, entry: entry, rating: value, meetingID: meetingID); answerCardID = nil; picked = nil; app.refreshResults(entry.meeting.id) }
                     }, intervals: workspace.options)
                 }
             }
             .task(id: current.map { $0.id + $0.fingerprint + $0.reviewFingerprint }) { await workspace.preview(root: app.root, entry: current) }
-            .onChange(of: current?.id) { _, _ in flipped = previewAnswer }
+            .onChange(of: current?.id) { _, id in
+                // Topic refresh can temporarily hide the same card while its membership reloads.
+                guard id != answerCardID, id != nil || !filtersBusy else { return }
+                answerCardID = previewAnswer ? id : nil
+            }
         }
         .task { await reload() }
         .onReceive(NotificationCenter.default.publisher(for: .posleJobsChanged)) { _ in Task { await reload() } }
         .onChange(of: app.folderSelection) { _, _ in
             if !decks.contains(where: { $0.id == deck }) { deck = "" }
-            picked = nil; flipped = false
+            picked = nil; answerCardID = nil
         }
-        .onChange(of: mode) { _, _ in flipped = previewAnswer; keepVisibleSelection() }
-        .onChange(of: deck) { _, _ in flipped = false; keepVisibleSelection(); app.assistantCardMeetingID = meetingID ?? (deck.isEmpty ? nil : deck) }
-        .onChange(of: query) { _, _ in flipped = false; keepVisibleSelection() }
-        .onChange(of: filters) { _, _ in flipped = false; keepVisibleSelection(); updateFilters() }
+        .onChange(of: mode) { _, _ in answerCardID = previewAnswer ? current?.id : nil; keepVisibleSelection() }
+        .onChange(of: deck) { _, _ in answerCardID = nil; keepVisibleSelection(); app.assistantCardMeetingID = meetingID ?? (deck.isEmpty ? nil : deck) }
+        .onChange(of: query) { _, _ in answerCardID = nil; keepVisibleSelection() }
+        .onChange(of: filters) { _, _ in answerCardID = nil; keepVisibleSelection(); updateFilters() }
         .onChange(of: filterRevision) { _, _ in updateFilters() }
         .onChange(of: app.visibleFeatures) { _, _ in updateFilters() }
-        .onChange(of: filtering.resultsRevision) { _, _ in flipped = false; keepVisibleSelection() }
+        .onChange(of: filtering.resultsRevision) { _, _ in
+            if !filtersBusy { keepVisibleSelection() }
+        }
         .onChange(of: app.navigationTarget?.id) { _, _ in revealTarget() }
         .onAppear {
             originFilters.configure(root: app.root)
@@ -139,7 +145,7 @@ struct CardsWorkspaceView: View {
                 }
                 Spacer(minLength: 8)
                 if workspace.canUndo && (app.folderSelection == nil || workspace.lastReviewMeetingID.flatMap { app.folderID(for: $0) } == app.folderSelection) {
-                    Button { Task { await workspace.undo(root: app.root, meetingID: meetingID); flipped = false } } label: { Image(systemName: "arrow.uturn.backward").frame(width: 24, height: 24) }
+                    Button { Task { await workspace.undo(root: app.root, meetingID: meetingID); answerCardID = nil } } label: { Image(systemName: "arrow.uturn.backward").frame(width: 24, height: 24) }
                         .buttonStyle(.plain).help(L("Отменить последнюю оценку")).accessibilityLabel(L("Отменить последнюю оценку")).disabled(workspace.saving)
                 }
                 if hasContent {
@@ -189,18 +195,25 @@ struct CardsWorkspaceView: View {
     }
     private var browser: some View {
         HStack(spacing: 0) {
-            List(selection: Binding(get: { current?.id }, set: { picked = $0; flipped = false })) {
+            List(selection: Binding(get: { current?.id }, set: { picked = $0; answerCardID = nil })) {
                 ForEach(visible) { entry in
-                    VStack(alignment: .leading, spacing: 5) {
+                    let deckTitle = !embedded && deck.isEmpty ? entry.meeting.title : nil
+                    let originTitle = filters.origins.count == 1 ? nil : entry.card.creationOrigin.badgeTitleKey
+                    VStack(alignment: .leading, spacing: 4) {
                         HStack(alignment: .firstTextBaseline) {
                             Text(entry.card.front).font(AppTypography.bodyStrong).lineLimit(2)
                             if entry.suspended { Image(systemName: "pause.circle").foregroundStyle(.secondary).accessibilityLabel(L("Не повторяется")) }
                         }
-                        Text(entry.card.back).font(AppTypography.control).foregroundStyle(.secondary).lineLimit(2)
-                        if let title = entry.card.creationOrigin.badgeTitleKey {
-                            Text(L(title)).font(AppTypography.caption).foregroundStyle(.secondary)
+                        Text(entry.card.back).font(AppTypography.control).foregroundStyle(.secondary).lineLimit(1)
+                        if deckTitle != nil || originTitle != nil {
+                            HStack(spacing: 6) {
+                                if let deckTitle { Text(deckTitle) }
+                                if let originTitle {
+                                    Text(L(originTitle)).accessibilityIdentifier("cards.row.origin." + entry.id)
+                                }
+                            }
+                            .font(AppTypography.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
-                        if !embedded { Text(entry.meeting.title).font(AppTypography.caption).foregroundStyle(.secondary).lineLimit(1) }
                     }.padding(.vertical, 6).tag(entry.id)
                 }
             }.listStyle(.plain).scrollContentBackground(.hidden).background(Ink.paper).frame(minWidth: 200, idealWidth: 240, maxWidth: 280)
@@ -209,6 +222,12 @@ struct CardsWorkspaceView: View {
                 if let entry = current { cardDetail(entry, showingAnswer: true).appContentLayout() }
             }.frame(maxWidth: .infinity)
         }
+    }
+    private func answerDisclosure(for entry: LibraryCardEntry) -> Binding<Bool> {
+        Binding(get: { answerCardID == entry.id }, set: { shown in
+            answerCardID = shown ? entry.id : nil
+            if shown { picked = entry.id }
+        })
     }
     private func cardDetail(_ entry: LibraryCardEntry, showingAnswer: Bool) -> some View {
         StudyCardContent(card: entry.card, flipped: showingAnswer, example: entry.example,

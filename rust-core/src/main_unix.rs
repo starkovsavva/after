@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, ValueEnum)]
-enum Command { CheckSpeech, Prepare, Transcribe, Diarize, Finalize, InstallLocal, InstallRuntime, Summarize, Example, Review, Check, CheckCloud, Pull, DiscoverModels, DiscoverLocal, DiscoverGguf, ImportGguf, Search, List, Import, Update, NotesList, NoteSave, NoteDelete, ContextSave, TemplateSave, TemplateDelete, NoteAttach, AttachmentRemove, AttachmentText, AttachmentPath, NotesSearch, NotesTasks, NotesBrief, ExpandNotes, CardsImport, CardsImportPreview, VoicePlan, KnowledgeRebuild }
+enum Command { CheckSpeech, Prepare, Transcribe, Diarize, Finalize, InstallLocal, InstallRuntime, Summarize, Example, Review, Check, CheckCloud, Pull, DiscoverModels, DiscoverLocal, DiscoverGguf, ImportGguf, Search, List, Import, Update, NotesList, NoteSave, NoteDelete, ContextSave, TemplateSave, TemplateDelete, NoteAttach, AttachmentRemove, AttachmentText, AttachmentPath, NotesSearch, NotesTasks, NotesBrief, ExpandNotes, CardsImport, CardsImportPreview, VoicePlan, KnowledgeRebuild, KbGraphAiGenerate }
 
 #[cfg(target_os = "linux")]
 #[derive(Parser)]
@@ -124,6 +124,11 @@ fn run(args: Args) -> Result<Value> {
         Command::KnowledgeRebuild => {
             let input = read_voice_input(io::stdin())?;
             Ok(json!({"knowledgeRebuild":posle_core::knowledge_rebuild_ai::generate(&args.root,&input)?}))
+        }
+        Command::KbGraphAiGenerate => {
+            let input = read_voice_input(io::stdin())?;
+            let preview = posle_core::knowledge_graph_ai::generate(&args.root, &input)?;
+            Ok(json!({"knowledgeGraphPreviewJSON":serde_json::to_string(&preview)?}))
         }
         Command::VoicePlan => {
             let mut request = read_voice_input(io::stdin())?; request["root"]=json!(args.root); request["command"]=json!("voice-plan");

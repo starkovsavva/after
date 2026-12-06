@@ -98,6 +98,7 @@ struct KnowledgeMeetingSourcesView: View {
             let changed = try await request("kb-meeting-link-change",arguments:arguments)
             let operation = try JSONDecoder().decode(MeetingLinkOperation.self,from:changed).operationID
             undoOperation = operation
+            NotificationCenter.default.post(name: .knowledgeLinksChanged, object: app.root)
             guard active else {return}
             didChange()
             await load()
@@ -115,6 +116,7 @@ struct KnowledgeMeetingSourcesView: View {
             let revision=try JSONDecoder().decode(KnowledgeLinkRevision.self,from:snapshot)
             _ = try await request("kb-undo", arguments:["operationID":UUID().uuidString.lowercased(),
                 "targetOperationID":original,"expectedWorkspaceRevision":revision.workspaceRevision,"expectedKBRevision":revision.kbRevision])
+            NotificationCenter.default.post(name: .knowledgeLinksChanged, object: app.root)
             guard active else {return}
             undoOperation=nil; didChange(); await load()
         } catch {

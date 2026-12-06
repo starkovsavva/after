@@ -104,7 +104,7 @@ pub fn meeting_directory(root: &Path, id: &str) -> Result<PathBuf> {
     Ok(directory)
 }
 
-fn compatible_meta(mut meta: Value, folder_id: &str) -> Result<Value> {
+pub(crate) fn compatible_meta(mut meta: Value, folder_id: &str) -> Result<Value> {
     let object = meta.as_object_mut().context("Метаданные должны быть объектом")?;
     ensure!(object.get("id").and_then(Value::as_str) == Some(folder_id), "Идентификатор встречи не совпадает с папкой");
     ensure!(object.get("title").and_then(Value::as_str).is_some(), "Нет названия встречи");

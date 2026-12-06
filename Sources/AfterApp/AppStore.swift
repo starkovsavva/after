@@ -23,6 +23,8 @@ final class AppStore: ObservableObject {
     struct SidebarPreferences: Codable { var foldersExpanded = true }
     @Published private(set) var foldersExpanded = true
     @Published var librarySection = "meetings"
+    @Published var knowledgeSection = "materials"
+    lazy var knowledgeGraphAI = KnowledgeGraphAIController(store: self)
     let notes: NotesStore
     let calendar: CalendarStore
     let trackerSync: TrackerSyncCoordinator
@@ -162,6 +164,7 @@ final class AppStore: ObservableObject {
     let audioLevels = AudioLevels()
     let localService = LocalModelService()
     let localRuntimeLease = LocalRuntimeLease()
+    var knowledgeGraphGenerationActive = false
     var knowledgeRebuildRunner: ProcessRunner?
     var knowledgeRebuildRunID: UUID?
     var knowledgeRebuildCloudAccountID: String?
@@ -334,6 +337,7 @@ final class AppStore: ObservableObject {
         }
     }
     private func folderSelectionDidChange() {
+        voice.scopeDidChange()
         if !visibleFeaturesSection(librarySection) { librarySection = "meetings" }
         if !filteredMeetings.contains(where: { $0.id == selection }) {
             selection = filteredMeetings.first?.id; loadSelection()
@@ -355,7 +359,8 @@ final class AppStore: ObservableObject {
         lifecycleFeatures = features
         if !visibleFeaturesSection(librarySection) { librarySection = "meetings" }
         if !effectiveSettings(for: selection).features.cards, tab == "cards" { tab = "summary" }
-        if !features.assistant { voice.dismiss() }
+        if before?.assistant == true && !features.assistant { voice.dismiss() }
+        voice.readFeaturesDidChange()
         calendar.setFeatureEnabled(features.calendar, tasksEnabled: features.tasks)
         if !preview, features.semanticSearch {
             SemanticIndexController.shared.connect(self)
@@ -378,8 +383,7 @@ final class AppStore: ObservableObject {
 
     func meetingDirectory(_ id: String) -> URL { root.appendingPathComponent("meetings/\(id)") }
     func read<T: Decodable>(_ url: URL) -> T? {
-        guard let bridge = try? RustBridge.shared.get(), let data = try? bridge.read(root: root, url: url) else { return nil }
-        return try? JSONDecoder().decode(T.self, from: data)
+        try? RustBridge.shared.get().read(root: root, url: url, as: T.self)
     }
     func write<T: Encodable>(_ value: T, _ url: URL) throws {
         try RustBridge.shared.get().write(root: root, url: url, value: value)
@@ -434,8 +438,7 @@ final class AppStore: ObservableObject {
     func reloadLibrary() {
         struct Library: Decodable { var meetings: [Meeting] }
         do {
-            let data = try RustBridge.shared.get().request(root: root, command: "list")
-            meetings = try JSONDecoder().decode(Library.self, from: data).meetings
+            meetings = try RustBridge.shared.get().request(root: root, command: "list", as: Library.self).meetings
         } catch { self.error = error.localizedDescription; return }
         // Interrupted jobs stay retryable. Never discard an existing source or transcript.
         for i in meetings.indices where ["processing", "recording"].contains(meetings[i].status) && !busy && !isRecording && !jobs.contains(objectID: meetings[i].id) {
@@ -1102,6 +1105,10 @@ final class AppStore: ObservableObject {
         }
     }
     func pause() { player?.pause(); isPlaying = false }
+    func navigateToLibrarySection(_ section: String) {
+        librarySection = section
+        pause()
+    }
     func seek(_ seconds: Double, play: Bool = false) {
         let value = min(max(seconds, 0), playbackDuration)
         player?.seek(to: value)
@@ -1179,8 +1186,6 @@ final class AppStore: ObservableObject {
         do { try text.write(to: url, atomically: true, encoding: .utf8) }
         catch { self.error = error.localizedDescription }
     }
-    func openGlobalSearch() { showingSearch = true }
-
     func cancelSearch() {
         searchTask?.cancel(); searchTask = nil; searchGeneration = UUID(); searching = false; searchOpeningID = nil
     }
@@ -1215,17 +1220,7 @@ final class AppStore: ObservableObject {
         searchOpeningID = hit.id; searchError = nil
         Task { [weak self] in
             do {
-                let valid = try await Task.detached(priority: .userInitiated) {
-                    struct Validation: Decodable { var valid: Bool }
-                    let data: Data
-                    if let noteID = hit.noteID, let revision = hit.noteRevision {
-                        data = try RustBridge.shared.get().request(root: root, command: "note-search-validate", arguments: ["noteID": noteID, "revision": revision])
-                    } else {
-                        data = try RustBridge.shared.get().request(root: root, command: "search-validate",
-                            arguments: ["meetingID": hit.meetingID, "sourceFingerprint": hit.sourceFingerprint])
-                    }
-                    return try JSONDecoder().decode(Validation.self, from: data).valid
-                }.value
+                let valid = try await Self.validateSearchHit(hit, root: root)
                 guard let self, self.showingSearch, self.searchGeneration == generation else { return }
                 self.searchOpeningID = nil
                 guard valid else {
@@ -1233,31 +1228,64 @@ final class AppStore: ObservableObject {
                     self.searchError = L("Данные встречи изменились. Выберите актуальный фрагмент в обновлённых результатах.")
                     return
                 }
-                self.navigateToSearchHit(hit)
+                guard (hit.kind != "card" || self.availableFeatures.cards),
+                      (hit.noteKind != "task" || self.availableFeatures.tasks) else {
+                    self.openSettings("features"); return
+                }
+                do {
+                    try self.revealSearchHit(hit)
+                    self.showingSearch = false
+                    self.cancelSearch()
+                } catch {
+                    self.updateSearch(immediate: true)
+                    self.searchError = error.localizedDescription
+                }
             } catch {
                 guard let self, self.showingSearch, self.searchGeneration == generation else { return }
                 self.searchOpeningID = nil; self.searchError = error.localizedDescription
             }
         }
     }
-    private func navigateToSearchHit(_ hit: SearchHit) {
-        guard (hit.kind != "card" || availableFeatures.cards), (hit.noteKind != "task" || availableFeatures.tasks) else { openSettings("features"); return }
+    nonisolated static func validateSearchHit(_ hit: SearchHit, root: URL) async throws -> Bool {
+        try await Task.detached(priority: .userInitiated) {
+            struct Validation: Decodable { var valid: Bool }
+            let data: Data
+            if let noteID = hit.noteID, let revision = hit.noteRevision {
+                data = try RustBridge.shared.get().request(root: root, command: "note-search-validate", arguments: ["noteID": noteID, "revision": revision])
+            } else {
+                data = try RustBridge.shared.get().request(root: root, command: "search-validate",
+                    arguments: ["meetingID": hit.meetingID, "sourceFingerprint": hit.sourceFingerprint])
+            }
+            return try JSONDecoder().decode(Validation.self, from: data).valid
+        }.value
+    }
+
+    /// Call after validating the result fingerprint; inspect the exact current
+    /// destination again before committing navigation.
+    func revealSearchHit(_ hit: SearchHit) throws {
+        guard (hit.kind != "card" || availableFeatures.cards), (hit.noteKind != "task" || availableFeatures.tasks) else {
+            throw AppError.message(L("Этот раздел выключен. Включите его в настройках → Возможности."))
+        }
         if let noteID = hit.noteID {
             notes.reload()
-            guard let note = notes.workspace.notes.first(where: { $0.id == noteID && $0.revision == hit.noteRevision }) else {
-                updateSearch(immediate: true); searchError = L("Заметка изменилась. Выберите актуальный результат."); return
+            guard let note = notes.workspace.notes.first(where: { $0.id == noteID && $0.revision == hit.noteRevision && $0.trashedAt == nil }) else {
+                throw AppError.message(L("Заметка изменилась. Выберите актуальный результат."))
             }
-            guard note.kind != "task" || availableFeatures.tasks else { openSettings("features"); return }
+            guard note.kind != "task" || availableFeatures.tasks else {
+                throw AppError.message(L("Этот раздел выключен. Включите его в настройках → Возможности."))
+            }
             if let meetingID = note.meetingID, let meeting: Meeting = read(meetingDirectory(meetingID).appendingPathComponent("meta.json")), meeting.libraryKind != "cards" { openMeeting(meetingID, tab: "notes") }
             else { librarySection = "inbox"; pause() }
             notes.selectedNoteID = note.id; notes.highlightedNoteID = note.id
-            showingSearch = false; cancelSearch(); return
+            return
         }
         let directory = meetingDirectory(hit.meetingID)
         guard let freshMeeting: Meeting = read(directory.appendingPathComponent("meta.json")) else {
-            updateSearch(immediate: true); searchError = L("Встреча больше недоступна. Результаты обновляются."); return
+            throw AppError.message(L("Встреча больше недоступна. Результаты обновляются."))
         }
-        guard freshMeeting.libraryKind != "cards" || availableFeatures.cards else { openSettings("features"); return }
+        guard freshMeeting.libraryKind != "cards" || availableFeatures.cards else {
+            throw AppError.message(L("Этот раздел выключен. Включите его в настройках → Возможности."))
+        }
         let freshTranscript: Transcript? = read(directory.appendingPathComponent("transcript.json"))
         let freshSummary: Summary? = read(directory.appendingPathComponent("summary.json"))
         let valid: Bool
@@ -1276,19 +1304,21 @@ final class AppStore: ObservableObject {
         }
         let validSegments = Set(freshTranscript?.segments.map(\.id) ?? [])
         guard valid, hit.segmentIDs.allSatisfy(validSegments.contains) else {
-            updateSearch(immediate: true)
-            searchError = L("Данные встречи изменились. Выберите актуальный фрагмент в обновлённых результатах.")
-            return
+            throw AppError.message(L("Данные встречи изменились. Выберите актуальный фрагмент в обновлённых результатах."))
         }
         if let index = meetings.firstIndex(where: { $0.id == freshMeeting.id }) { meetings[index] = freshMeeting }
         else { meetings.insert(freshMeeting, at: 0) }
         libraryFilter = ""
         if folderSelection != nil, folderSelection != folderID(for: hit.meetingID) { folderSelection = folderID(for: hit.meetingID) }
         librarySection = "meetings"; selection = hit.meetingID; loadSelection()
-        tab = hit.kind == "transcript" ? "transcript" : hit.kind == "card" ? "cards" : "summary"
+        switch hit.kind {
+        case "transcript": tab = "transcript"
+        case "card": tab = "cards"
+        default: tab = "summary"
+        }
         navigationTarget = NavigationTarget(meetingID: hit.meetingID, kind: hit.kind, segmentID: hit.segmentIDs.first,
                                             itemIndex: hit.itemIndex, cardID: hit.cardID)
-        transcriptSearch = ""; showingSearch = false; cancelSearch()
+        transcriptSearch = ""
     }
     private static func cardSearchText(_ card: Flashcard) -> String {
         [card.front, card.back, card.context].joined(separator: "\n")

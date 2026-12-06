@@ -20,6 +20,7 @@ private struct VoiceDraftRecord: Codable {
     var selectedTargetIDs: [String]? = nil
     var reviewText: String? = nil
     var previousQuestions: [String]? = nil
+    var materialQuestionContinuation: Bool? = nil
     var restartOfJobID: String? = nil
 }
 
@@ -29,17 +30,40 @@ final class VoiceCommandController: ObservableObject {
     @Published var isPresented = false
     @Published var text = "" { didSet {
         guard !restoringDraft else { return }
-        if text != oldValue && phase == .editing { restartOfJobID = nil; knowledgeAnswer = nil; knowledgeOpeningID = nil; assistantRead = nil; assistantNotes = nil; plan = nil; interruptedPlanID = nil; interruptedOperationID = nil }
+        if text != oldValue && phase == .editing {
+            restartOfJobID = nil; knowledgeAnswer = nil; knowledgeOpeningID = nil
+            projectBrief = nil; projectBriefNeedsRefresh = false
+            assistantRead = nil; assistantNotes = nil; jarvisMatches = nil
+            jarvisSemantic = nil; plan = nil; interruptedPlanID = nil; interruptedOperationID = nil
+        }
         scheduleDraftSave()
     } }
     @Published private(set) var phase = Phase.editing { didSet { if !restoringDraft { _ = flushDraft() } } }
     @Published private(set) var message: String?
     @Published private(set) var plan: VoicePlan?
     @Published private(set) var result: VoiceResult?
-    @Published private(set) var knowledgeAnswer: KnowledgeAnswer?
+    @Published private(set) var knowledgeAnswer: KnowledgeAnswer? {
+        didSet { if !staleKnowledgeSourceIDs.isEmpty { staleKnowledgeSourceIDs.removeAll() } }
+    }
+    @Published private(set) var staleKnowledgeSourceIDs: Set<String> = []
     @Published private(set) var knowledgeOpeningID: String?
+    @Published private(set) var projectBrief: JarvisProjectBrief?
+    @Published private(set) var projectBriefNeedsRefresh = false
+    private var knowledgeMaterialsOnly = false
+    private var materialQuestionContinuation = false
     @Published private(set) var assistantRead: AssistantReadResponse?
     @Published private(set) var assistantNotes: AssistantNoteResponse?
+    @Published private(set) var jarvisMatches: JarvisNavigation.Matches?
+    @Published private(set) var jarvisOpeningID: String?
+    @Published private(set) var jarvisSemantic: JarvisSemanticMatches?
+    private let jarvisSemanticSearch = KnowledgeSearchController()
+    private struct JarvisReadScope {
+        let root: URL
+        let folderID: String?
+        let requiredFeatures: [AppFeature]
+    }
+    private var jarvisReadScope: JarvisReadScope?
+    private var isNavigatingJarvisSource = false
     private var noteSearchFolderID: String?
     private var noteSearchSelection: String?
     private var noteSearchRoot: URL?
@@ -98,6 +122,17 @@ final class VoiceCommandController: ObservableObject {
             if let id = draft.folderID { context["folderID"] = id }
             else if draft.folderScopeCaptured == true { context["folderID"] = NSNull() }
             previousQuestions = Self.retainedQuestions(draft.previousQuestions ?? [])
+            if draft.materialQuestionContinuation == true {
+                if draft.folderID == store.folderSelection {
+                    materialQuestionContinuation = true
+                    jarvisReadScope = JarvisReadScope(root: store.root, folderID: draft.folderID,
+                                                     requiredFeatures: [.knowledgeBase, .assistant])
+                } else {
+                    previousQuestions = []
+                    context = ["folderID": store.folderSelection as Any? ?? NSNull()]
+                    message = L("Область поиска изменилась. Повторите поиск.")
+                }
+            }
             restartOfJobID = draft.restartOfJobID
             text = draft.text
             if let planID = draft.planID, let operationID = draft.operationID {
@@ -132,9 +167,14 @@ final class VoiceCommandController: ObservableObject {
     }
     func present(taskID: String? = nil, title: String? = nil, projectID: String? = nil) {
         guard let store else { return }
-        guard store.isFeatureEnabled(.assistant) else { store.openSettings("features"); return }
+        if taskID != nil || projectID != nil {
+            guard store.isFeatureEnabled(.assistant) else { store.openSettings("features"); return }
+        }
         if !hasDraft && !isWorking {
             generation = UUID(); knowledgeAnswer = nil; knowledgeOpeningID = nil; assistantRead = nil; assistantNotes = nil
+            projectBrief = nil; projectBriefNeedsRefresh = false
+            jarvisMatches = nil; jarvisSemantic = nil; jarvisOpeningID = nil
+            jarvisReadScope = nil; knowledgeMaterialsOnly = false; materialQuestionContinuation = false
             readConversation = nil; noteConversation = nil
             previousQuestions = []; restartOfJobID = nil
             text = ""; plan = nil; result = nil; phase = .editing; message = nil; context = [:]
@@ -147,7 +187,9 @@ final class VoiceCommandController: ObservableObject {
             } else if store.librarySection == "inbox", let id = store.notes.selectedNoteID,
                       let note = store.notes.notes.first(where: { $0.id == id }) {
                 context["noteID"] = id; contextLabel = note.displayTitle
-            } else { contextLabel = L("Библиотека") }
+            } else {
+                contextLabel = store.notes.workspace.folders.first(where: { $0.id == store.folderSelection })?.name ?? L("Библиотека")
+            }
             if let project = projectID ?? store.activeTaskProjectID {
                 context["projectID"] = project
                 if contextLabel == L("Библиотека") { contextLabel = LF("Проект: {0}", arguments: [String(describing: project)]) }
@@ -176,8 +218,11 @@ final class VoiceCommandController: ObservableObject {
         restored["folderID"] = restored["folderID"] ?? job.config.folderID.map { $0 as Any } ?? NSNull()
         restoringDraft = true
         generation = UUID(); context = restored
+        jarvisMatches = nil; jarvisSemantic = nil; jarvisOpeningID = nil
+        jarvisReadScope = nil; knowledgeMaterialsOnly = false; materialQuestionContinuation = false
         previousQuestions = Self.retainedQuestions(input["previousQuestions"] as? [String] ?? [])
         text = command; plan = nil; result = nil; knowledgeAnswer = nil; knowledgeOpeningID = nil
+        projectBrief = nil; projectBriefNeedsRefresh = false
         interruptedPlanID = nil; interruptedOperationID = nil; selectedTargetIDs = []; reviewText = ""
         restartOfJobID = job.id; phase = .editing
         if let id = restored["meetingID"] as? String { contextLabel = store.meetings.first { $0.id == id }?.title ?? L("Встреча") }
@@ -191,15 +236,26 @@ final class VoiceCommandController: ObservableObject {
     func dismiss() {
         guard phase != .applying else { return }
         if isWorking { cancelWork() }
+        let keepMaterialContinuation = phase == .editing && materialQuestionContinuation
         generation = UUID(); knowledgeAnswer = nil; knowledgeOpeningID = nil; assistantNotes = nil; readConversation = nil; noteConversation = nil
+        projectBrief = nil; projectBriefNeedsRefresh = false
+        jarvisMatches = nil; jarvisSemantic = nil; jarvisOpeningID = nil
+        knowledgeMaterialsOnly = false
+        if !keepMaterialContinuation { jarvisReadScope = nil; materialQuestionContinuation = false }
         _ = flushDraft(); isPresented = false
     }
     func editCommand() {
-        guard !isWorking else { return }; knowledgeAnswer = nil; knowledgeOpeningID = nil; phase = .editing; plan = nil; selectedTargetIDs = []; reviewText = ""; message = nil
+        guard !isWorking else { return }
+        generation = UUID(); task?.cancel()
+        clearJarvisResults()
+        phase = .editing; selectedTargetIDs = []; reviewText = ""
     }
     func reset() {
         guard !isWorking else { return }
         knowledgeAnswer = nil; knowledgeOpeningID = nil; assistantRead = nil; assistantNotes = nil; readConversation = nil; noteConversation = nil
+        projectBrief = nil; projectBriefNeedsRefresh = false
+        jarvisMatches = nil; jarvisSemantic = nil; jarvisOpeningID = nil
+        jarvisReadScope = nil; knowledgeMaterialsOnly = false; materialQuestionContinuation = false
         previousQuestions = []; restartOfJobID = nil
         text = ""; plan = nil; result = nil; interruptedPlanID = nil; interruptedOperationID = nil; phase = .editing; message = nil
         isPresented = false; present()
@@ -225,6 +281,8 @@ final class VoiceCommandController: ObservableObject {
     /// evidence on the next turn; Rust retrieves and verifies originals again.
     func continueQuestion() {
         guard !isWorking, knowledgeAnswer != nil else { return }
+        generation = UUID(); task?.cancel()
+        materialQuestionContinuation = knowledgeMaterialsOnly
         let topic = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if !topic.isEmpty { previousQuestions.append(topic) }
         previousQuestions = Self.retainedQuestions(previousQuestions)
@@ -350,13 +408,84 @@ final class VoiceCommandController: ObservableObject {
         return (profile.features ?? store.effectiveSettings(for: scope.meetingID, folderID: scope.folderID).features).assistant
     }
     func perform() {
-        guard let store, !isWorking, !store.busy, !store.stoppingRecording else { return }
-        do {
-            guard try captureFolderScope(store) else { store.openSettings("features"); return }
-        } catch { message = error.localizedDescription; return }
+        guard let store, !isWorking, !store.isTerminating else { return }
         let command = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !command.isEmpty, command.utf8.count <= 8_000 else { message = L("Сократите поручение или разделите его на несколько."); return }
-        if let followUp = AssistantReadPlan.parseFollowUp(command), plan == nil {
+        let localCommand = JarvisNavigation.commandText(command)
+        let assistantEnabled = store.isFeatureEnabled(.assistant)
+        let inKnowledgeBase = store.librarySection == "knowledge"
+        let isNewRequest = plan == nil && interruptedPlanID == nil && restartOfJobID == nil
+        let isMaterialQuestion = isNewRequest &&
+            (materialQuestionContinuation || JarvisNavigation.asksAboutKnowledge(command, inKnowledgeBase: inKnowledgeBase))
+        if isNewRequest {
+            let navigation = JarvisNavigation.parse(command)
+            switch navigation {
+            case .projectBrief(let project):
+                performProjectBrief(project, store: store)
+                return
+            case .graph(let instruction):
+                guard store.isFeatureEnabled(.knowledgeBase) else {
+                    message = L("Этот раздел выключен. Включите его в настройках → Возможности."); return
+                }
+                if let instruction {
+                    guard instruction.utf8.count <= KnowledgeGraphAIController.maximumInstructionBytes else {
+                        message = L("Сократите поручение или разделите его на несколько."); return
+                    }
+                    guard store.knowledgeGraphAI.canStart else {
+                        message = L("Дождитесь текущей обработки."); return
+                    }
+                }
+                store.knowledgeSection = "graph"
+                store.navigateToLibrarySection("knowledge")
+                if let instruction { store.knowledgeGraphAI.start(instruction: instruction) }
+                finishJarvisNavigation()
+                return
+            case .section(let section):
+                if let feature = section.feature, !store.isFeatureEnabled(feature) {
+                    message = L("Этот раздел выключен. Включите его в настройках → Возможности."); return
+                }
+                store.navigateToLibrarySection(section.rawValue)
+                finishJarvisNavigation()
+                return
+            case .semantic(let query):
+                performJarvisSemanticSearch(query, store: store)
+                return
+            case .missingQuery:
+                message = L("Укажите название или слово для поиска."); return
+            case .lookup(let lookup):
+                // Preserve the established task and note commands with their
+                // richer result details and follow-up navigation.
+                let scope = AssistantReadPlan.Scope(folderID: store.folderSelection,
+                                                    projectID: context["projectID"] as? String)
+                let hasExistingRoute = AssistantNoteQuery.parse(localCommand) != nil
+                    || AssistantReadPlan.parse(localCommand, scope: scope) != nil
+                    || AssistantReadPlan.parseFollowUp(localCommand) != nil
+                if !assistantEnabled || !hasExistingRoute {
+                    performJarvisSearch(lookup, store: store)
+                    return
+                }
+            case nil:
+                if !isMaterialQuestion, let lookup = JarvisNavigation.keyword(command),
+                   !assistantEnabled || (inKnowledgeBase && JarvisNavigation.isKnowledgeKeyword(lookup, command: command))
+                       || store.meetings.contains(where: { JarvisNavigation.titleMatches(lookup.query, $0.title) })
+                       || store.notes.workspace.notes.contains(where: {
+                           $0.trashedAt == nil && JarvisNavigation.titleMatches(lookup.query, $0.displayTitle)
+                       }) {
+                    performJarvisSearch(lookup, store: store)
+                    return
+                }
+            }
+        }
+        if isMaterialQuestion {
+            performJarvisKnowledgeQuestion(command, store: store)
+            return
+        }
+        do {
+            guard try captureFolderScope(store) else {
+                message = L("Включите ответы и поручения Джарвиса в настройках."); return
+            }
+        } catch { message = error.localizedDescription; return }
+        if let followUp = AssistantReadPlan.parseFollowUp(localCommand), plan == nil {
             if noteConversation != nil { performNoteFollowUp(followUp, store: store) }
             else { performReadFollowUp(followUp, store: store) }
             return
@@ -365,7 +494,7 @@ final class VoiceCommandController: ObservableObject {
         if interruptedPlanID != nil && plan == nil {
             message = L("Сначала проверьте результат прерванного поручения в библиотеке. Чтобы создать новое, измените текст или нажмите «Новое поручение»."); return
         }
-        if plan == nil, let note = AssistantNoteQuery.parse(command) {
+        if plan == nil, let note = AssistantNoteQuery.parse(localCommand) {
             guard context["projectID"] == nil else {
                 message = L("Поиск заметок по проекту пока недоступен. Выберите папку или всю библиотеку.")
                 return
@@ -376,10 +505,13 @@ final class VoiceCommandController: ObservableObject {
         if plan == nil {
             let scope = AssistantReadPlan.Scope(folderID: context["folderID"] as? String,
                                                 projectID: context["projectID"] as? String)
-            if let read = AssistantReadPlan.parse(command, scope: scope) {
+            if let read = AssistantReadPlan.parse(localCommand, scope: scope) {
                 performAssistantRead(read, store: store)
                 return
             }
+        }
+        guard !store.busy, !store.stoppingRecording else {
+            message = L("Дождитесь текущей обработки."); return
         }
         if let plan, plan.status == "ready", plan.reviewRequired == true {
             prepareReview(plan)
@@ -402,6 +534,7 @@ final class VoiceCommandController: ObservableObject {
         if let restartOfJobID { input["restartOfJobID"] = restartOfJobID }
         input["text"] = command; input["now"] = Date().timeIntervalSince1970
         input["timeZoneOffsetMinutes"] = TimeZone.current.secondsFromGMT() / 60
+        jarvisReadScope = nil; knowledgeMaterialsOnly = false; materialQuestionContinuation = false
         phase = .planning; message = nil; result = nil; plan = nil; knowledgeAnswer = nil; knowledgeOpeningID = nil
         task = Task {
             do {
@@ -411,28 +544,18 @@ final class VoiceCommandController: ObservableObject {
                 }
                 guard current == generation, !Task.isCancelled else { return }
                 var calendarQuestion = command
+                let folderID = context["folderID"] as? String
                 if planned.status == "question" {
-                    // Classification may take minutes. Capture permission and
-                    // visible events now, immediately before the read-only
-                    // synthesis job; selected context never enters this input.
                     guard let query = planned.query else { throw AppError.message(L("Не удалось подготовить вопрос по библиотеке.")) }
-                    let clock = Date()
                     calendarQuestion = command + "\n" + query
-                    let snapshot = store.calendar.knowledgeSnapshot(question: calendarQuestion, now: clock)
-                    var question: [String: Any] = ["text": command, "query": query, "questionOnly": true,
-                        "now": clock.timeIntervalSince1970, "timeZoneOffsetMinutes": TimeZone.current.secondsFromGMT(for: clock) / 60,
-                        "calendar": try JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot))]
-                    if let folderID = context["folderID"] { question["folderID"] = folderID }
-                    let questionData = try JSONSerialization.data(withJSONObject: question, options: [.sortedKeys])
-                    guard let answered = try await store.worker("voice-plan", input: questionData)?.voicePlan,
-                          answered.status == "answered" else { throw AppError.message(L("Не удалось получить ответ по библиотеке.")) }
+                    let answered = try await store.planLibraryQuestion(command, query: query, folderID: folderID)
                     guard current == generation, !Task.isCancelled else { return }
                     planned = answered
                 }
                 plan = planned
                 if planned.status == "answered" {
                     guard let answer = planned.knowledgeAnswer else { throw AppError.message(L("Не удалось прочитать ответ по библиотеке.")) }
-                    let checked = try await validateCalendarAnswer(answer, question: calendarQuestion)
+                    let checked = try await store.validateKnowledgeCalendarAnswer(answer, question: calendarQuestion, folderID: folderID)
                     guard current == generation, !Task.isCancelled else { return }
                     knowledgeAnswer = checked; result = nil; plan = nil
                     interruptedPlanID = nil; interruptedOperationID = nil; phase = .result
@@ -444,6 +567,329 @@ final class VoiceCommandController: ObservableObject {
             } catch {
                 guard current == generation else { return }
                 phase = .editing; message = error is CancellationError ? L("Поручение остановлено.") : error.localizedDescription
+            }
+        }
+    }
+
+    private func performJarvisSearch(_ lookup: JarvisNavigation.Lookup, store: AppStore) {
+        if lookup.kind == .cards, !store.isFeatureEnabled(.cards) {
+            message = L("Этот раздел выключен. Включите его в настройках → Возможности."); return
+        }
+        if lookup.kind == .task, !store.isFeatureEnabled(.tasks) {
+            message = L("Этот раздел выключен. Включите его в настройках → Возможности."); return
+        }
+        let root = store.root, folderID = store.folderSelection
+        let current = beginJarvisRead(root: root, folderID: folderID)
+        task = Task {
+            do {
+                let response = try await JarvisNavigation.search(lookup, root: root, folderID: folderID)
+                guard current == generation, !Task.isCancelled, isPresented else { return }
+                guard store.root == root, store.folderSelection == folderID else {
+                    phase = .editing; message = L("Область поиска изменилась. Повторите поиск."); return
+                }
+                let matches = JarvisNavigation.Matches(response: response, lookup: lookup, root: root, folderID: folderID)
+                jarvisMatches = matches
+                phase = .result
+                if let hit = matches.directMatch { openJarvisHit(hit) }
+            } catch {
+                guard current == generation, !Task.isCancelled, isPresented else { return }
+                phase = .editing; message = L(error.localizedDescription)
+            }
+        }
+    }
+
+    func openJarvisHit(_ hit: SearchHit) {
+        guard let store, !isWorking, isPresented,
+              let matches = jarvisMatches, matches.hits.contains(hit) else { return }
+        guard store.root == matches.root, store.folderSelection == matches.folderID else {
+            jarvisMatches = nil; phase = .editing
+            message = L("Область поиска изменилась. Повторите поиск."); return
+        }
+        generation = UUID(); let current = generation
+        jarvisOpeningID = hit.id; phase = .planning; message = nil
+        task = Task {
+            do {
+                let valid = try await AppStore.validateSearchHit(hit, root: matches.root)
+                guard current == generation, !Task.isCancelled, isPresented else { return }
+                guard store.root == matches.root, store.folderSelection == matches.folderID else {
+                    jarvisMatches = nil
+                    throw AppError.message(L("Область поиска изменилась. Повторите поиск."))
+                }
+                guard valid else { throw AppError.message(L("Источник изменился или удалён. Повторите поиск.")) }
+                isNavigatingJarvisSource = true
+                defer { isNavigatingJarvisSource = false }
+                try openValidatedJarvisHit(hit, folderID: matches.folderID, store: store)
+                finishJarvisNavigation()
+            } catch {
+                guard current == generation, !Task.isCancelled, isPresented else { return }
+                jarvisOpeningID = nil
+                phase = jarvisMatches == nil ? .editing : .result
+                message = L(error.localizedDescription)
+            }
+        }
+    }
+
+    private func openValidatedJarvisHit(_ hit: SearchHit, folderID: String?, store: AppStore) throws {
+        let changed = AppError.message(L("Источник изменился или удалён. Повторите поиск."))
+        if let noteID = hit.noteID {
+            guard store.notes.reload(),
+                  let note = store.notes.workspace.notes.first(where: { $0.id == noteID }),
+                  note.revision == hit.noteRevision, note.trashedAt == nil else { throw changed }
+            let (profile, _) = try store.folderProfile(for: note.folderID == nil ? note.meetingID : nil, folderID: note.folderID)
+            guard folderID == nil || profile.folderID == folderID else { throw changed }
+            if note.kind == "task" {
+                guard (profile.features ?? store.settings.features).tasks else { throw changed }
+                store.openTask(id: noteID)
+                guard store.librarySection == "tasks", let selected = store.notes.pendingTaskNavigationID,
+                      store.notes.tasks.contains(where: { $0.id == selected && ($0.id == noteID || $0.noteID == noteID) }) else { throw changed }
+            } else {
+                store.openCapturedNote(note)
+            }
+            return
+        }
+        let (profile, _) = try store.folderProfile(for: hit.meetingID)
+        guard folderID == nil || profile.folderID == folderID,
+              hit.kind != "card" || (profile.features ?? store.settings.features).cards else { throw changed }
+        try store.revealSearchHit(hit)
+    }
+
+    private func clearJarvisResults() {
+        plan = nil; result = nil; message = nil; knowledgeAnswer = nil; knowledgeOpeningID = nil
+        projectBrief = nil; projectBriefNeedsRefresh = false
+        assistantRead = nil; assistantNotes = nil; readConversation = nil; noteConversation = nil
+        jarvisMatches = nil; jarvisSemantic = nil; jarvisOpeningID = nil
+        jarvisReadScope = nil; knowledgeMaterialsOnly = false; materialQuestionContinuation = false
+    }
+
+    private func beginJarvisRead(root: URL, folderID: String?, requiredFeatures: [AppFeature] = []) -> UUID {
+        generation = UUID()
+        clearJarvisResults()
+        jarvisReadScope = JarvisReadScope(root: root, folderID: folderID, requiredFeatures: requiredFeatures)
+        phase = .planning
+        return generation
+    }
+
+    func scopeDidChange() {
+        guard let store, let scope = jarvisReadScope, !isNavigatingJarvisSource, phase != .applying,
+              store.root != scope.root || store.folderSelection != scope.folderID else { return }
+        invalidateJarvisRead(in: store, message: L("Область поиска изменилась. Повторите поиск."))
+    }
+
+    func readFeaturesDidChange() {
+        guard let store, let scope = jarvisReadScope, !isNavigatingJarvisSource, phase != .applying else { return }
+        if let brief = projectBrief, let message = projectBriefFeatureError(brief, in: store) {
+            invalidateJarvisRead(in: store, message: message)
+            return
+        }
+        guard let disabled = scope.requiredFeatures.first(where: { feature in
+                  feature == .assistant ? !store.activeSettings.features.assistant : !store.isFeatureEnabled(feature)
+        }) else { return }
+        let message: String
+        switch disabled {
+        case .knowledgeBase: message = L("Включите базу знаний в настройках → Возможности.")
+        case .semanticSearch: message = L("Включите «Смысловой поиск» в настройках.")
+        default: message = L("Включите ответы и поручения Джарвиса в настройках.")
+        }
+        invalidateJarvisRead(in: store, message: message)
+    }
+
+    private func invalidateJarvisRead(in store: AppStore, message: String) {
+        generation = UUID(); task?.cancel(); jarvisSemanticSearch.cancel()
+        clearJarvisResults()
+        previousQuestions = []
+        context = ["folderID": store.folderSelection as Any? ?? NSNull()]
+        contextLabel = store.notes.workspace.folders.first(where: { $0.id == store.folderSelection })?.name ?? L("Библиотека")
+        phase = .editing
+        self.message = message
+    }
+
+    private func finishJarvisNavigation() {
+        clearJarvisResults()
+        phase = .result
+        isPresented = false
+    }
+
+    func presentProjectBrief(_ project: String) {
+        guard let store, !isWorking, !store.isTerminating else { return }
+        present()
+        let command = LF("Подготовь к созвону по проекту «{0}»", arguments: [project])
+        guard !hasDraft || text == command else {
+            message = L("Завершите текущее поручение, чтобы открыть бриф.")
+            return
+        }
+        text = command
+        performProjectBrief(project, store: store)
+    }
+
+    private func performProjectBrief(_ project: String?, store: AppStore) {
+        guard let project, !project.isEmpty else {
+            message = L("Укажите название проекта. Например, «Подготовь к созвону по проекту Пилот».")
+            return
+        }
+        guard store.isFeatureEnabled(.knowledgeBase) else {
+            message = L("Включите базу знаний в настройках → Возможности.")
+            return
+        }
+        let root = store.root, folderID = store.folderSelection
+        context = ["folderID": folderID as Any? ?? NSNull()]
+        contextLabel = store.notes.folder(folderID)?.name ?? L("Все папки")
+        let current = beginJarvisRead(root: root, folderID: folderID, requiredFeatures: [.knowledgeBase])
+        task = Task {
+            do {
+                let brief = try await JarvisProjectBrief.load(root: root, folderID: folderID, project: project)
+                guard current == generation, !Task.isCancelled, isPresented, store.folderSelection == folderID else { return }
+                if let message = projectBriefFeatureError(brief, in: store) {
+                    throw AppError.message(message)
+                }
+                projectBrief = brief
+                phase = .result
+            } catch {
+                guard current == generation, !Task.isCancelled, isPresented else { return }
+                phase = .editing; message = L(error.localizedDescription)
+            }
+        }
+    }
+
+    private func projectBriefFeatureError(_ brief: JarvisProjectBrief, in store: AppStore) -> String? {
+        let features = store.effectiveSettings(folderID: brief.folderID).features
+        guard features.knowledgeBase else { return L("Включите базу знаний в настройках → Возможности.") }
+        if !brief.openTasks.isEmpty, !features.tasks {
+            return L("Настройки задач изменились. Подготовьте бриф заново.")
+        }
+        return nil
+    }
+
+    func openProjectBriefSource(_ source: KnowledgeSource) {
+        guard let store, !store.isTerminating, let brief = projectBrief, let scope = jarvisReadScope, phase == .result,
+              knowledgeOpeningID == nil, brief.contains(source), store.folderSelection == scope.folderID else { return }
+        let current = generation
+        knowledgeOpeningID = source.id
+        message = nil
+        task = Task {
+            do {
+                let valid = try await JarvisProjectBrief.validate(source, root: scope.root, folderID: scope.folderID, project: brief.project)
+                guard current == generation, !Task.isCancelled, isPresented, projectBrief == brief,
+                      store.root == scope.root, store.folderSelection == scope.folderID else { return }
+                guard valid, store.isFeatureEnabled(.knowledgeBase) else {
+                    projectBrief = nil
+                    projectBriefNeedsRefresh = true
+                    phase = .editing
+                    message = L("Материалы проекта изменились. Подготовьте бриф заново.")
+                    knowledgeOpeningID = nil
+                    return
+                }
+                isNavigatingJarvisSource = true
+                defer { isNavigatingJarvisSource = false }
+                var destination = source
+                if source.kind == "summary", source.segmentID != nil {
+                    destination.kind = "transcript"
+                    destination.itemIndex = nil
+                }
+                try store.revealKnowledgeSource(destination)
+                finishJarvisNavigation()
+            } catch {
+                guard current == generation, isPresented else { return }
+                knowledgeOpeningID = nil; message = L(error.localizedDescription)
+            }
+        }
+    }
+
+    private func performJarvisKnowledgeQuestion(_ command: String, store: AppStore) {
+        guard store.isFeatureEnabled(.knowledgeBase) else {
+            message = L("Включите базу знаний в настройках → Возможности."); return
+        }
+        guard !store.busy, !store.stoppingRecording else {
+            message = L("Дождитесь текущей обработки."); return
+        }
+        let root = store.root, folderID = store.folderSelection
+        do {
+            let (profile, _) = try store.folderProfile(folderID: folderID)
+            guard (profile.features ?? store.activeSettings.features).assistant else {
+                message = L("Включите ответы и поручения Джарвиса в настройках."); return
+            }
+        } catch { message = L(error.localizedDescription); return }
+        let topics = materialQuestionContinuation ? previousQuestions : []
+        previousQuestions = topics
+        context = ["folderID": folderID as Any? ?? NSNull()]
+        // The base-library assistant is resolved by the captured profile, not
+        // by the currently selected meeting in a different section.
+        let current = beginJarvisRead(root: root, folderID: folderID, requiredFeatures: [.knowledgeBase, .assistant])
+        materialQuestionContinuation = !topics.isEmpty
+        task = Task {
+            do {
+                let query = JarvisNavigation.questionSearchPhrase(command)
+                let additionalQueries = topics.suffix(2).map(JarvisNavigation.questionSearchPhrase)
+                let plan = try await store.planLibraryQuestion(command, query: query, folderID: folderID, materialsOnly: true,
+                                                               previousQuestions: topics, additionalQueries: additionalQueries)
+                guard current == generation, !Task.isCancelled, isPresented else { return }
+                guard store.root == root, store.folderSelection == folderID,
+                      store.isFeatureEnabled(.knowledgeBase), store.activeSettings.features.assistant else {
+                    phase = .editing; message = L("Область поиска изменилась. Повторите поиск."); return
+                }
+                guard let answer = plan.knowledgeAnswer else {
+                    throw AppError.message(L("Не удалось прочитать ответ по библиотеке."))
+                }
+                knowledgeMaterialsOnly = true
+                knowledgeAnswer = answer
+                phase = .result
+            } catch {
+                guard current == generation, !Task.isCancelled, isPresented else { return }
+                phase = .editing; message = L(error.localizedDescription)
+            }
+        }
+    }
+
+    private func performJarvisSemanticSearch(_ query: String, store: AppStore) {
+        guard store.isFeatureEnabled(.semanticSearch) else {
+            message = L("Включите «Смысловой поиск» в настройках."); return
+        }
+        let root = store.root, folderID = store.folderSelection
+        let current = beginJarvisRead(root: root, folderID: folderID, requiredFeatures: [.semanticSearch])
+        jarvisSemanticSearch.update(store: store, query: query, scope: "all", immediate: true) { [weak self, weak store] in
+            guard let self, let store, current == generation, isPresented else { return }
+            guard store.root == root, store.folderSelection == folderID, store.isFeatureEnabled(.semanticSearch) else {
+                phase = .editing; message = L("Область поиска изменилась. Повторите поиск."); return
+            }
+            if let error = jarvisSemanticSearch.error {
+                phase = .editing; message = L(error); return
+            }
+            jarvisSemantic = JarvisSemanticMatches(sources: jarvisSemanticSearch.sources,
+                warnings: jarvisSemanticSearch.warnings, status: jarvisSemanticSearch.semanticStatus,
+                root: root, folderID: folderID)
+            phase = .result
+        }
+    }
+
+    func openJarvisSemanticSource(_ source: KnowledgeSource) {
+        guard let store, !isWorking, isPresented, let matches = jarvisSemantic,
+              matches.sources.contains(source) else { return }
+        guard store.root == matches.root, store.folderSelection == matches.folderID, store.isFeatureEnabled(.semanticSearch) else {
+            jarvisSemantic = nil; phase = .editing
+            message = L("Область поиска изменилась. Повторите поиск."); return
+        }
+        generation = UUID(); let current = generation
+        jarvisOpeningID = source.id; phase = .planning; message = nil
+        task = Task {
+            do {
+                let root = matches.root, folderID = matches.folderID
+                let valid = try await Task.detached(priority: .userInitiated) {
+                    try AppStore.knowledgeSourceIsCurrent(source, root: root, folderID: folderID)
+                }.value
+                guard current == generation, !Task.isCancelled, isPresented else { return }
+                guard store.root == root, store.folderSelection == folderID, store.isFeatureEnabled(.semanticSearch) else {
+                    jarvisSemantic = nil
+                    throw AppError.message(L("Область поиска изменилась. Повторите поиск."))
+                }
+                guard valid else { throw AppError.message(L("Источник изменился или удалён. Повторите поиск.")) }
+                isNavigatingJarvisSource = true
+                defer { isNavigatingJarvisSource = false }
+                try store.revealKnowledgeSource(source)
+                finishJarvisNavigation()
+            } catch {
+                guard current == generation, !Task.isCancelled, isPresented else { return }
+                jarvisOpeningID = nil
+                phase = jarvisSemantic == nil ? .editing : .result
+                message = L(error.localizedDescription)
             }
         }
     }
@@ -825,73 +1271,56 @@ final class VoiceCommandController: ObservableObject {
         }
     }
 
-    /// The worker's calendar snapshot was taken before the model call. Re-read
-    /// EventKit only after it finishes, before exposing any event-derived fact.
-    private func validateCalendarAnswer(_ answer: KnowledgeAnswer, question: String) async throws -> KnowledgeAnswer {
-        guard let store else { throw CancellationError() }
-        let cited = Set(answer.paragraphs.flatMap(\.sourceIDs))
-        let sources = answer.sources.filter { $0.kind == "calendar" && cited.contains($0.id) }
-        guard !sources.isEmpty else { return answer }
-        let snapshot = store.calendar.knowledgeSnapshot(question: question, includingEventIDs: Set(sources.compactMap(\.eventID))), root = store.root
-        let invalid: Set<String> = try await Task.detached(priority: .userInitiated) {
-            struct Validation: Decodable { var valid: Bool }
-            let calendar = try JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot))
-            var invalid = Set<String>()
-            for source in sources {
-                try Task.checkCancellation()
-                let value = try JSONSerialization.jsonObject(with: JSONEncoder().encode(source))
-                // A revoked permission, changed event, or unavailable check is
-                // insufficient evidence to display the old calendar claim.
-                do {
-                    let data = try RustBridge.shared.get().request(root: root, command: "knowledge-validate-source", arguments: ["source": value, "calendar": calendar])
-                    let validation = try JSONDecoder().decode(Validation.self, from: data)
-                    if !validation.valid { invalid.insert(source.id) }
-                } catch { invalid.insert(source.id) }
-            }
-            return invalid
-        }.value
-        try Task.checkCancellation()
-        guard !invalid.isEmpty else { return answer }
-        var checked = answer
-        checked.paragraphs.removeAll { !$0.sourceIDs.allSatisfy { !invalid.contains($0) } }
-        let remaining = Set(checked.paragraphs.flatMap(\.sourceIDs))
-        checked.sources.removeAll { !remaining.contains($0.id) }
-        let warning = L("События календаря изменились во время ответа. Устаревшие утверждения убраны; задайте вопрос ещё раз.")
-        if !checked.warnings.contains(warning) { checked.warnings.append(warning) }
-        if checked.paragraphs.isEmpty {
-            checked.title = L("Источники изменились")
-            checked.paragraphs = [KnowledgeParagraph(text: L("Не удалось подтвердить ответ по актуальным событиям календаря."))]
-        }
-        return checked
-    }
-
     /// Citation routing is allowed only for a source in the current answer,
     /// after Rust has checked its fingerprint against the current library.
     func openKnowledgeSource(_ source: KnowledgeSource) {
         guard let store, !isWorking, phase == .result, knowledgeOpeningID == nil,
+              !staleKnowledgeSourceIDs.contains(source.id),
               knowledgeAnswer?.sources.contains(source) == true else { return }
-        let current = generation, root = store.root
+        let current = generation, root = store.root, folderID = context["folderID"] as? String
+        let materialsOnly = knowledgeMaterialsOnly
+        if materialsOnly, store.folderSelection != folderID || !store.isFeatureEnabled(.knowledgeBase) || !store.activeSettings.features.assistant {
+            message = L("Источник изменился или больше недоступен. Задайте вопрос ещё раз."); return
+        }
         let calendar = source.kind == "calendar" ? store.calendar.knowledgeSnapshot(question: text, includingEventIDs: Set([source.eventID].compactMap { $0 })) : nil
         knowledgeOpeningID = source.id; message = nil
         task = Task {
             do {
-                var arguments: [String: Any] = ["source": try JSONSerialization.jsonObject(with: JSONEncoder().encode(source))]
-                if let calendar { arguments["calendar"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(calendar)) }
-                let request = arguments
                 let valid = try await Task.detached(priority: .userInitiated) {
-                    struct Validation: Decodable { var valid: Bool }
-                    let data = try RustBridge.shared.get().request(root: root, command: "knowledge-validate-source", arguments: request)
-                    return try JSONDecoder().decode(Validation.self, from: data).valid
+                    try AppStore.knowledgeSourceIsCurrent(source, root: root, folderID: folderID, calendar: calendar,
+                                                          materialsOnly: materialsOnly)
                 }.value
-                guard current == generation, isPresented, knowledgeAnswer?.sources.contains(source) == true else { return }
+                guard current == generation, !Task.isCancelled, isPresented, store.root == root,
+                      knowledgeAnswer?.sources.contains(source) == true else { return }
                 knowledgeOpeningID = nil
-                guard valid else { message = L("Источник изменился или больше недоступен. Задайте вопрос ещё раз."); return }
+                if materialsOnly, store.folderSelection != folderID || !store.isFeatureEnabled(.knowledgeBase) || !store.activeSettings.features.assistant {
+                    message = L("Источник изменился или больше недоступен. Задайте вопрос ещё раз."); return
+                }
+                guard valid else {
+                    staleKnowledgeSourceIDs.insert(source.id)
+                    message = L("Источник изменился или больше недоступен. Задайте вопрос ещё раз.")
+                    return
+                }
+                isNavigatingJarvisSource = true
+                defer { isNavigatingJarvisSource = false }
                 try store.revealKnowledgeSource(source, calendar: calendar)
                 dismiss()
             } catch {
                 guard current == generation, isPresented else { return }
                 knowledgeOpeningID = nil; message = error.localizedDescription
             }
+        }
+    }
+
+    func retryKnowledgeQuestion() {
+        guard let store, !isWorking, !store.busy, phase == .result, knowledgeOpeningID == nil,
+              knowledgeAnswer != nil, !staleKnowledgeSourceIDs.isEmpty else { return }
+        if knowledgeMaterialsOnly {
+            materialQuestionContinuation = !previousQuestions.isEmpty
+            performJarvisKnowledgeQuestion(text, store: store)
+        } else {
+            editCommand()
+            perform()
         }
     }
 
@@ -905,6 +1334,11 @@ final class VoiceCommandController: ObservableObject {
         #endif
         let previousPhase = phase
         generation = UUID(); task?.cancel(); phase = .editing; knowledgeAnswer = nil; knowledgeOpeningID = nil
+        projectBrief = nil; projectBriefNeedsRefresh = false
+        jarvisSemanticSearch.cancel()
+        jarvisMatches = nil; jarvisSemantic = nil; jarvisOpeningID = nil
+        jarvisReadScope = nil; knowledgeMaterialsOnly = false
+        if materialQuestionContinuation { previousQuestions = []; materialQuestionContinuation = false; _ = flushDraft() }
         if [.authorizing, .capturing].contains(previousPhase) { store.cancelJob() }
         if previousPhase == .capturing { capture.discard() }
         message = L("Остановлено. Текст поручения сохранён.")
@@ -931,6 +1365,7 @@ final class VoiceCommandController: ObservableObject {
             folderID: context["folderID"] as? String, folderScopeCaptured: context.keys.contains("folderID"), projectID: context["projectID"] as? String, selectedTargetIDs: phase == .reviewing || phase == .applying ? selectedTargetIDs.sorted() : nil,
             reviewText: phase == .reviewing || phase == .applying ? reviewText : nil,
             previousQuestions: previousQuestions.isEmpty ? nil : previousQuestions,
+            materialQuestionContinuation: materialQuestionContinuation && phase != .result ? true : nil,
             restartOfJobID: phase == .result ? nil : restartOfJobID)
         do { try store.write(value, store.root.appendingPathComponent("voice-draft.json")); return true }
         catch { message = L("Не удалось сохранить поручение. Оставьте панель открытой и повторите сохранение."); return false }

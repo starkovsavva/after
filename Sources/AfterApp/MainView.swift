@@ -129,11 +129,9 @@ struct MainView: View {
             }
         }
         .overlay(alignment: .bottomTrailing) {
-            if store.isFeatureEnabled(.assistant) {
-                VoiceCommandOverlay(controller: store.voice).environmentObject(store)
-                    .padding(.trailing, 20)
-                    .padding(.bottom, showsPlayer ? 64 : 20)
-            }
+            VoiceCommandOverlay(controller: store.voice).environmentObject(store)
+                .padding(.trailing, 20)
+                .padding(.bottom, showsPlayer ? 64 : 20)
         }
         .sheet(isPresented: $store.showingCaptureDrafts) {
             VStack(spacing: 0) {
@@ -163,7 +161,7 @@ struct MainView: View {
         }
         .sheet(isPresented: $store.showingSettings) { SettingsView(section: store.settingsSection).environmentObject(store) }
         .sheet(isPresented: $store.showingRecord) { RecordView().environmentObject(store) }
-        .sheet(isPresented: $store.showingSearch) { SearchView().environmentObject(store) }
+        .modifier(KnowledgeGraphAutomationObserver(store: store))
         .alert(L("Переместить встречу в Корзину?"), isPresented: $confirmDelete, presenting: pendingDeleteMeeting) { meeting in
             Button(L("Отмена"), role: .cancel) {}
             Button(L("В Корзину"), role: .destructive) { store.trashMeeting(meeting.id) }
@@ -193,40 +191,28 @@ struct MainView: View {
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Button { store.openGlobalSearch() } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    Text(L("Поиск")).foregroundStyle(.secondary)
-                    Spacer(minLength: 0)
-                    Text("⌘K").font(AppTypography.caption).foregroundStyle(.tertiary)
-                }.font(AppTypography.control).afterSearchFieldSurface()
-            }.buttonStyle(.plain).padding(.horizontal, 12).padding(.top, 18).padding(.bottom, 18)
-                .accessibilityLabel(L("Поиск по всей библиотеке. Command K"))
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-            folderScope.padding(.horizontal, 12).padding(.bottom, 8)
-            VStack(spacing: 2) {
-                libraryButton("meetings", L("Встречи"), "waveform")
-                libraryButton("inbox", L("Заметки"), "note.text")
-                if store.isFeatureEnabled(.knowledgeBase) { libraryButton("knowledge", L("База знаний"), "books.vertical") }
-                if store.isFeatureEnabled(.tasks) { libraryButton("tasks", L("Задачи"), "checklist") }
-                if store.isFeatureEnabled(.cards) { libraryButton("cards", L("Карточки"), "rectangle.on.rectangle") }
-                if store.isFeatureEnabled(.calendar) { libraryButton("calendar", L("Календарь"), "calendar") }
-            }.padding(.horizontal, 8)
-            folderNavigation
-            if store.isFeatureEnabled(.tasks) {
-                Text(L("Библиотека")).font(AppTypography.captionStrong).foregroundStyle(.secondary)
-                    .padding(.horizontal, 18).padding(.top, 24).padding(.bottom, 7)
-                libraryButton("contexts", L("Проекты и люди"), "folder").padding(.horizontal, 8)
-            }
-            libraryButton("trash", L("Корзина"), "trash").padding(.horizontal, 8)
-                .padding(.top, store.isFeatureEnabled(.tasks) ? 0 : 20)
-                }
+                    folderScope.padding(.horizontal, 12).padding(.bottom, 8)
+                    VStack(spacing: 2) {
+                        libraryButton("meetings", L("Встречи"), "waveform")
+                        libraryButton("inbox", L("Заметки"), "note.text")
+                        if store.isFeatureEnabled(.knowledgeBase) { libraryButton("knowledge", L("База знаний"), "books.vertical") }
+                        if store.isFeatureEnabled(.tasks) { libraryButton("tasks", L("Задачи"), "checklist") }
+                        if store.isFeatureEnabled(.cards) { libraryButton("cards", L("Карточки"), "rectangle.on.rectangle") }
+                        if store.isFeatureEnabled(.calendar) { libraryButton("calendar", L("Календарь"), "calendar") }
+                    }.padding(.horizontal, 8)
+                    folderNavigation
+                    if store.isFeatureEnabled(.tasks) {
+                        Text(L("Библиотека")).font(AppTypography.captionStrong).foregroundStyle(.secondary)
+                            .padding(.horizontal, 18).padding(.top, 24).padding(.bottom, 7)
+                        libraryButton("contexts", L("Проекты и люди"), "folder").padding(.horizontal, 8)
+                    }
+                    libraryButton("trash", L("Корзина"), "trash").padding(.horizontal, 8)
+                        .padding(.top, store.isFeatureEnabled(.tasks) ? 0 : 20)
+                }.padding(.top, 18)
             }
             Spacer(minLength: 12)
-            if ProcessInfo.processInfo.arguments.contains("--preview") && !ProcessInfo.processInfo.arguments.contains("--snapshot") {
-                Text(L("Демонстрационные данные")).font(AppTypography.caption).foregroundStyle(Ink.warning).padding(.horizontal, 18).padding(.bottom, 8)
-            }
             Button { store.openSettings() } label: {
                 HStack(spacing: 9) {
                     Image(systemName: "slider.horizontal.3").frame(width: 18)
@@ -319,7 +305,7 @@ struct MainView: View {
     }
 
     private func libraryButton(_ id: String, _ title: String, _ icon: String) -> some View {
-        Button { store.librarySection = id; store.pause() } label: {
+        Button { store.navigateToLibrarySection(id) } label: {
             HStack(spacing: 9) {
                 Image(systemName: icon).foregroundStyle(.secondary).frame(width: 18)
                 Text(title)
@@ -424,9 +410,21 @@ struct MainView: View {
         }.background(Color(nsColor: .textBackgroundColor).opacity(0.3))
     }
 
+    @ViewBuilder private var appName: some View {
+        let name = Text(L("After")).font(AppTypography.controlStrong).padding(.leading, 4)
+        if store.isPreview && !ProcessInfo.processInfo.arguments.contains("--snapshot") {
+            let mode = L("Режим предпросмотра")
+            name.help(mode)
+                .accessibilityValue(Text(mode))
+                .accessibilityIdentifier("toolbar.preview-mode")
+        } else {
+            name
+        }
+    }
+
     private var topbar: some View {
         HStack(spacing: 10) {
-            Text(L("After")).font(AppTypography.controlStrong).padding(.leading, 4)
+            appName
             HStack(spacing: 8) {
                 if store.isRecording {
                     if store.stoppingRecording { ProgressView().controlSize(.small) }
@@ -451,11 +449,10 @@ struct MainView: View {
                 .buttonStyle(.plain).appLayoutAnchor("toolbar.note").help(L("Быстрая заметка · ⇧⌘N")).accessibilityLabel(L("Быстрая заметка"))
             Button { store.chooseFile() } label: { Image(systemName: "arrow.down.doc").frame(width: 28, height: 28) }
                 .disabled(store.startingRecording).buttonStyle(.plain).appLayoutAnchor("toolbar.file").help(L("Импорт аудио или видео · ⌘O")).accessibilityLabel(L("Импорт аудио или видео"))
-            if store.isFeatureEnabled(.assistant) {
-                Button { store.presentVoice() } label: { Image(systemName: "mic").frame(width: 28, height: 28) }
-                    .buttonStyle(.plain).help(L("Голосовое поручение · ⇧⌘M")).accessibilityLabel(L("Голосовое поручение"))
-                    .accessibilityIdentifier("voice.open")
-            }
+            Button { store.presentVoice() } label: {
+                Label(L("Джарвис"), systemImage: "sparkle")
+            }.buttonStyle(AfterSoftButtonStyle()).help(L("Джарвис · ⌘K"))
+                .accessibilityIdentifier("voice.open")
             Divider().frame(height: 18).padding(.horizontal, 3)
             Button {
                 if store.isRecording { Task { await store.stopRecording() } }

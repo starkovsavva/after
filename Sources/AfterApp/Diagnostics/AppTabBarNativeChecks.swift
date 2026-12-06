@@ -79,19 +79,29 @@ enum NativeTabNavigation {
         for candidate in candidates { if candidate.press() { return } }
         throw AppError.message("Native tab cannot be activated: " + identifier)
     }
-    static func click(_ identifier: String, in root: NSView, window: NSWindow) throws {
+    static func click(_ identifier: String, in root: NSView, window: NSWindow, activatesWindow: Bool = true) throws {
         guard let candidate = nodes(in: root).first(where: { $0.identifier == identifier && $0.enabled && $0.frame?.isEmpty == false }),
               let frame = candidate.frame else { throw AppError.message("Native tab click geometry missing: " + identifier) }
-        NSApp.activate(ignoringOtherApps: true); window.makeKeyAndOrderFront(nil)
+        if activatesWindow {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        }
         let point = window.convertPoint(fromScreen: NSPoint(x: frame.midX, y: frame.midY))
-        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        let events = try [NSEvent.EventType.leftMouseDown, .leftMouseUp].map { type in
             guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                                                 windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0) else {
                 throw AppError.message("Native tab click event unavailable")
             }
-            // Queue both events before returning to AppKit. A native button's
-            // mouseDown may enter tracking and wait for its queued mouseUp.
-            NSApp.postEvent(event, atStart: false)
+            return event
+        }
+        // A mouse-down can synchronously track until mouse-up. Dispatch
+        // against the transient window without refocusing or relying on the
+        // app's key window to deliver the popover's first event.
+        if !activatesWindow {
+            NSApp.postEvent(events[1], atStart: true)
+            window.sendEvent(events[0])
+        } else {
+            events.forEach { NSApp.postEvent($0, atStart: false) }
         }
     }
     static func key(_ characters: String, code: UInt16, window: NSWindow) throws {

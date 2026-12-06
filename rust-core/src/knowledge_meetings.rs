@@ -54,10 +54,11 @@ fn shortened(value: &str, limit: usize) -> String {
 }
 fn profile(root: &Path, id: &str, folder: Option<&str>) -> Result<String> {
     let source = json!({"meetingID":id});
-    let resolver = crate::ai_config::FeatureResolver::new(root)?;
-    ensure!(resolver.features_for(&source)?.knowledge_base && resolver.in_scope(&source, &json!({"folderID":folder})),
+    // Permission and fingerprint must come from the same committed workspace.
+    let profile = crate::ai_config::FeatureResolver::new(root)?.resolve_profile(&source)?;
+    ensure!(profile.features.knowledge_base && folder.is_none_or(|id| profile.folder_id.as_deref() == Some(id)),
         "Источник недоступен в выбранной области базы знаний");
-    Ok(crate::ai_config::profile_for_input(root, &source)?.fingerprint)
+    Ok(profile.fingerprint)
 }
 
 /// Only persisted, fully published transcript segments and summaries whose

@@ -60,6 +60,8 @@ pub mod scoped_share;
 pub mod managed_embeddings;
 #[cfg(unix)]
 pub mod knowledge_rebuild_ai;
+#[cfg(unix)]
+pub mod knowledge_graph_ai;
 pub mod knowledge_contract;
 pub(crate) mod knowledge_meetings;
 mod knowledge_vectors;
@@ -89,11 +91,11 @@ fn data_path(root: &Path, relative: &str) -> Result<PathBuf> {
     if relative.components().any(|p| !matches!(p, Component::Normal(_))) {
         bail!("Недопустимый путь библиотеки");
     }
-    let allowed = ["settings.json", "sidebar-state.json", "language-state.json", "overview-drafts.json", "voice-draft.json", "capture-drafts.json", "material-filters.json", "meta.json", "transcript.json", "summary.json", "examples.json", "review-state.json"];
+    let allowed = ["settings.json", "sidebar-state.json", "language-state.json", "overview-drafts.json", "voice-draft.json", "capture-drafts.json", "material-filters.json", "knowledge-graph-automation.json", "meta.json", "transcript.json", "summary.json", "examples.json", "review-state.json"];
     let name = relative.file_name().and_then(|s| s.to_str()).context("Нет имени файла")?;
     if !allowed.contains(&name) { bail!("Этот файл не относится к библиотеке"); }
     let components: Vec<_> = relative.components().collect();
-    if ["settings.json", "sidebar-state.json", "language-state.json", "overview-drafts.json", "voice-draft.json", "capture-drafts.json", "material-filters.json"].contains(&name) {
+    if ["settings.json", "sidebar-state.json", "language-state.json", "overview-drafts.json", "voice-draft.json", "capture-drafts.json", "material-filters.json", "knowledge-graph-automation.json"].contains(&name) {
         if components.len() != 1 { bail!("Недопустимый путь настроек"); }
     } else {
         if components.len() != 3 || components[0].as_os_str() != "meetings" { bail!("Недопустимый путь встречи"); }
@@ -130,15 +132,27 @@ pub fn request(value: &Value) -> Result<Value> {
         "source-snapshot" => source_snapshot::snapshot(&root, value),
         "list" => Ok(json!({"meetings": storage::list_meetings(&root)?})),
         "kb-rebuild-generate" => knowledge_rebuild_ai::generate(&root,value),
+        "kb-graph-ai-generate" => knowledge_graph_ai::generate(&root,value),
         command if command.starts_with("kb-") => workspace_repository::knowledge_dispatch(&root,value),
         "assistant-find" | "assistant-find-validate" | "assistant-find-validate-list" => assistant_find::dispatch(&root,value),
         "assistant-note-find" | "assistant-note-validate" => assistant_note_find::dispatch(&root,value),
         "knowledge-meeting-suggestions" => knowledge_meetings::suggestions(&root,value),
         "knowledge-meeting-validate" => knowledge_meetings::validate_for_note(&root,value),
         "knowledge-search" => knowledge::lookup(&root, value),
+        "knowledge-project-brief" => knowledge::project_brief(&root, value),
+        "knowledge-project-brief-validate" => knowledge::validate_project_source(&root, value),
         "knowledge-validate-source" => knowledge::validate_source(&root, value),
         "search-validate" => search::validate(&root, value["meetingID"].as_str().context("Нет ID встречи")?, value["sourceFingerprint"].as_str().unwrap_or("")),
-        "search" => search::search(&root, value["query"].as_str().unwrap_or(""), value["scope"].as_str().unwrap_or("all"), value["limit"].as_u64().unwrap_or(60).min(100) as usize),
+        "search" => {
+            let query = value["query"].as_str().unwrap_or("");
+            let scope = value["scope"].as_str().unwrap_or("all");
+            let limit = value["limit"].as_u64().unwrap_or(60).min(100) as usize;
+            match value.get("folderID") {
+                None | Some(Value::Null) => search::search(&root, query, scope, limit),
+                Some(folder) => search::search_in_folder(&root, query, scope, limit,
+                    folder.as_str().context("Некорректная область поиска")?),
+            }
+        }
         "read" => {
             let path = data_path(&root, value["path"].as_str().context("Нет пути")?)?;
             if !path.exists() { return Ok(Value::Null); }

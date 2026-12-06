@@ -5,6 +5,8 @@ use rusqlite::backup::Backup;
 use std::sync::{Mutex,OnceLock};
 use uuid::Uuid;
 
+mod graph;
+
 const MIGRATION_DIR: &str = ".knowledge-migration";
 const JOURNAL: &str = "current.json";
 const KB_SCHEMA: i64 = 2;
@@ -360,7 +362,9 @@ pub(super) fn fingerprint(connection: &Connection) -> Result<String> {
         "blocked":r.get::<_,i64>(2)? != 0,"revision":r.get::<_,i64>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let collections=list_collections(connection)?;
     let meeting_links=list_meeting_links(connection,None)?;
-    hash(&json!({"links":links,"feedback":feedback,"collections":collections,"meetingLinks":meeting_links}))
+    let mut data = json!({"links":links,"feedback":feedback,"collections":collections,"meetingLinks":meeting_links});
+    if let Some(rows) = graph::ai::fingerprint_rows(connection)? { data["graphAIEdges"] = rows; }
+    hash(&data)
 }
 fn references_removed(value:&Value, removed:&BTreeSet<String>) -> bool {
     if let Some(object)=value.as_object() {
@@ -370,7 +374,7 @@ fn references_removed(value:&Value, removed:&BTreeSet<String>) -> bool {
         if object.get("members").and_then(Value::as_array).is_some_and(|members|
             members.iter().filter_map(Value::as_str).any(|id|removed.contains(id))) {return true;}
     }
-    false
+    graph::ai::references_removed(value, removed)
 }
 
 /// Prune references in the same SQLite transaction as a new client's hard
@@ -381,6 +385,7 @@ pub(super) fn prune_removed(transaction:&Transaction<'_>,removed:&BTreeSet<Strin
     transaction.execute_batch("CREATE TABLE IF NOT EXISTS kb_collections(id TEXT PRIMARY KEY,name TEXT NOT NULL,members TEXT NOT NULL,pinned INTEGER NOT NULL,hidden INTEGER NOT NULL,revision INTEGER NOT NULL,created_at REAL NOT NULL,updated_at REAL NOT NULL)")?;
     transaction.execute_batch(MEETING_LINKS_TABLE)?;
     let mut changed=super::knowledge_rebuild::prune_removed(transaction,removed)?;
+    changed |= graph::ai::prune_removed(transaction, removed)?;
     for id in removed {
         changed |= transaction.execute("DELETE FROM kb_links WHERE from_id=?1 OR to_id=?1",[id])? > 0;
         changed |= transaction.execute("DELETE FROM kb_feedback WHERE first_id=?1 OR second_id=?1",[id])? > 0;
@@ -1500,6 +1505,8 @@ pub(super) fn dispatch(root: &Path, input: &Value) -> Result<Value> {
     }
     if command=="kb-topic-source-validate" {return crate::knowledge_mixed_inventory::validate_source(root,input);}
     if command=="kb-note-search" { return search_notes(root,input); }
+    if command=="kb-graph" { return graph::read(root, input); }
+    if command.starts_with("kb-graph-ai-") { return graph::ai::dispatch(root, input, command); }
     if command=="kb-meeting-links" { return meeting_links(root,input); }
     if command=="kb-meeting-backlinks" { return meeting_backlinks(root,input); }
     // Resolve a potentially restored meeting outside the notes lock to avoid lock inversion.

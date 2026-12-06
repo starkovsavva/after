@@ -29,19 +29,32 @@ enum MaterialFilterNativeNavigation {
         // A host's AX children can include its attached popover. Prefer that
         // popover's own smaller window for native activation coordinates.
         roots(host).filter { root in
-            root.window?.isVisible == true && NativeTabNavigation.nodes(in: root).contains {
-                $0.identifier == identifier && $0.enabled && $0.frame?.isEmpty == false
+            guard let window = root.window, window.isVisible, let content = window.contentView else { return false }
+            return NativeTabNavigation.nodes(in: root).contains {
+                guard $0.identifier == identifier, $0.enabled, let frame = $0.frame, !frame.isEmpty else { return false }
+                let center = window.convertPoint(fromScreen: NSPoint(x: frame.midX, y: frame.midY))
+                return content.bounds.contains(content.convert(center, from: nil))
             }
         }.min { first, second in
             guard let a = first.window?.frame, let b = second.window?.frame else { return false }
             return a.width * a.height < b.width * b.height
         }
     }
-    static func add(_ title: String, prefix: String, host: NSView) async throws {
+    static func add(_ title: String, prefix: String, host: NSView, field: String? = nil) async throws {
         // A popover can publish its Apply node before the action Menu mounts.
         // SwiftUI may expose that Menu as a virtual menu button rather than an
         // NSPopUpButton/AXPopUpButton, so resolve its own AX identifier directly.
         let identifier = prefix + ".add"
+        func checkSelection() async throws {
+            guard let field else { return }
+            let inserted = prefix + ".row.remove." + field
+            for _ in 0..<100 {
+                roots(host).forEach { $0.layoutSubtreeIfNeeded() }
+                if contains(inserted, host: host) { return }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            throw AppError.message("Material filter menu did not add \(title) to \(prefix)")
+        }
         var candidates: [NativeTabNavigation.Node] = []
         for _ in 0..<100 {
             try await Task.sleep(for: .milliseconds(20))
@@ -58,6 +71,7 @@ enum MaterialFilterNativeNavigation {
                 menu.delegate?.menuNeedsUpdate?(menu); menu.delegate?.menuWillOpen?(menu); menu.update()
                 if let index = menu.items.firstIndex(where: { $0.title == title && $0.isEnabled }) {
                     menu.performActionForItem(at: index)
+                    try await checkSelection()
                     return
                 }
             }
@@ -73,27 +87,29 @@ enum MaterialFilterNativeNavigation {
         RunLoop.main.add(timer, forMode: .default)
         defer { timer.invalidate() }
         var opened = false
-        for _ in 0..<40 {
+        for _ in 0..<8 {
             // Removing a criterion rebuilds SwiftUI's virtual menu node. Never
             // activate the cached AX object collected before that transition.
             let liveRoots = roots(host)
             liveRoots.forEach { $0.layoutSubtreeIfNeeded(); $0.window?.displayIfNeeded() }
-            let live = liveRoots.flatMap { NativeTabNavigation.nodes(in: $0) }.filter {
+            let activationRoot = controlRoot(identifier, host: host) ?? host
+            let live = NativeTabNavigation.nodes(in: activationRoot).filter {
                 $0.identifier == identifier && $0.enabled && $0.frame?.isEmpty == false
             }
             if live.contains(where: { $0.press() }) || driver.sentSelection { opened = true; break }
             if let liveRoot = controlRoot(identifier, host: host), let liveWindow = liveRoot.window {
                 // A virtual AX menu can reject Press while AppKit attaches it.
                 // Use the actual freshly measured control's native mouse path.
-                try NativeTabNavigation.click(identifier, in: liveRoot, window: liveWindow)
-                try await Task.sleep(for: .milliseconds(50))
+                try NativeTabNavigation.click(identifier, in: liveRoot, window: liveWindow,
+                                              activatesWindow: liveWindow === host.window)
+                try await Task.sleep(for: .milliseconds(220))
                 if driver.sentSelection || NSApp.windows.contains(where: { $0.isVisible && $0.level == .popUpMenu }) {
                     opened = true; break
                 }
             }
             try await Task.sleep(for: .milliseconds(20))
         }
-        guard opened else { throw AppError.message("Material filter menu did not accept native activation: " + identifier) }
+        guard opened else { throw AppError.message("Material filter menu did not accept native activation: \(identifier) → \(title)") }
         for _ in 0..<150 {
             if driver.finished { break }
             try await Task.sleep(for: .milliseconds(20))
@@ -101,6 +117,7 @@ enum MaterialFilterNativeNavigation {
         guard driver.finished && driver.sentSelection && !driver.timedOut else {
             throw AppError.message("Material filter action menu did not select: " + identifier + " → " + title)
         }
+        try await checkSelection()
     }
     @MainActor private final class MenuActionDriver: NSObject {
         let title: String
@@ -178,7 +195,20 @@ enum CardsNativeChecks {
         UnsavedEditorRegistry.set(id: registration, title: "Карточка", dirty: true)
         UnsavedEditorRegistry.remove(id: registration)
         try expect(!UnsavedEditorRegistry.hasUnsaved, "Closing an editor did not release the exit gate")
-        let app = AppStore(preview: true)
+        let app = AppStore(preview: true, executor: { job, _, _ in
+            guard job.kind == "example", let meetingID = job.config.meetingID,
+                  job.config.extra.count == 2, job.config.extra.first == "--card" else {
+                throw AppError.message("Unexpected job in the card examples fixture")
+            }
+            try await Task.sleep(for: .milliseconds(350))
+            let example = [job.config.extra[1]: ["example": "Let's circle back after lunch.",
+                                                 "translation": "Вернёмся к вопросу после обеда.",
+                                                 "explanation": "Дополнительный пример для повторения."]]
+            let url = root.appendingPathComponent("meetings/\(meetingID)/examples.json")
+            try JSONEncoder().encode(example).write(to: url, options: .atomic)
+            return nil
+        })
+        app.settings.features.cards = true
         try expect(app.meetings.isEmpty, "Cards checks require an empty fixture")
         let bridge = try RustBridge.shared.get()
         let data = try bridge.request(root: root, command: "card-save", arguments: ["front": "circle back", "back": "Вернуться к вопросу", "newDeckTitle": "Рабочие фразы"])
@@ -220,6 +250,26 @@ enum CardsNativeChecks {
         defer { window.orderOut(nil) }
         try await wait(host, window) { NativeTabNavigation.contains("cards.mode.all", in: host) }
         try expect(NativeTabNavigation.isSelected("cards.mode.study", in: host), "Cards must start in the selected review tab")
+        try NativeTabNavigation.press("cards.review.show-answer", in: host)
+        try await wait(host, window) { NativeTabNavigation.contains("cards.example.generate", in: host) }
+        try NativeTabNavigation.click("cards.example.generate", in: host, window: window)
+        try await wait(host, window) { app.jobs.jobs.contains { $0.kind == "example" && $0.objectID == id && $0.state == "succeeded" } }
+        try await wait(host, window) { NativeTabNavigation.contains("cards.example.result", in: host) }
+        try expect(NativeTabNavigation.contains("cards.review.rate.3", in: host)
+                   && !NativeTabNavigation.contains("cards.review.show-answer", in: host),
+                   "The completed example must keep the current answer open and available for rating")
+        await workspace.reload(root: root, meetingID: id)
+        try expect(workspace.entries.first?.card.id == edited.card.id
+                   && workspace.entries.first?.example?.example == "Let's circle back after lunch."
+                   && workspace.entries.allSatisfy { $0.review == nil }
+                   && app.jobs.jobs.filter { $0.kind == "example" }.count == 1,
+                   "Example must generate once for the displayed card and leave the review history alone")
+        try NativeTabNavigation.press("cards.review.rate.3", in: host)
+        try await wait(host, window) { NativeTabNavigation.contains("cards.review.show-answer", in: host) }
+        await workspace.reload(root: root, meetingID: id)
+        try expect(workspace.entries.first { $0.card.id == edited.card.id }?.review?.count == 1,
+                   "An explicit grade must still be recorded once for the reviewed card")
+        print("PASS: clicking Example keeps the answer visible; only the explicit grade advances review")
         try NativeTabNavigation.press("cards.mode.all", in: host)
         try await wait(host, window) { NativeTabNavigation.isSelected("cards.mode.all", in: host) && !NativeTabNavigation.isSelected("cards.mode.study", in: host) }
         try await wait(host, window) { descendants(host, as: NSTableView.self).contains { $0.numberOfRows >= 2 } }
@@ -247,9 +297,11 @@ enum CardsNativeChecks {
         let afterRetry = try bridge.read(root: root, url: app.meetingDirectory(id).appendingPathComponent("summary.json"))
         try expect(afterRetry == intact, "Load failure changed card data")
         print("PASS: visible per-deck errors and retry preserve the underlying cards")
+        window.orderOut(nil)
+        window.contentView = nil
         try await verifyOriginFilters(root: root, app: app)
         try await AppTabBarNativeChecks.run()
-        print("6 native card workflow checks passed")
+        print("7 native card workflow checks passed")
     }
     private static func verifyOriginFilters(root: URL, app: AppStore) async throws {
         let bridge = try RustBridge.shared.get()
@@ -344,7 +396,8 @@ enum CardsNativeChecks {
         host.sizingOptions = []; host.frame = NSRect(x: 0, y: 0, width: 960, height: 700)
         let window = NSWindow(contentRect: host.frame, styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false; window.appearance = NSAppearance(named: .aqua)
-        window.contentView = host; window.makeKeyAndOrderFront(nil)
+        window.contentView = host; window.center()
+        NSApp.activate(ignoringOtherApps: true); window.makeKeyAndOrderFront(nil)
         defer { window.orderOut(nil); window.contentView = nil }
         func hasCount(_ value: Int) -> Bool {
             NativeTabNavigation.nodes(in: host).contains { $0.identifier == "cards.count" && $0.value == String(value) }
@@ -361,7 +414,7 @@ enum CardsNativeChecks {
                 try MaterialFilterNativeNavigation.press("cards.filters.row.remove.origin", host: host)
             }
             if origin != .all {
-                try await MaterialFilterNativeNavigation.add(L("Происхождение"), prefix: "cards.filters", host: host)
+                try await MaterialFilterNativeNavigation.add(L("Происхождение"), prefix: "cards.filters", host: host, field: "origin")
                 try await wait(host, window) { MaterialFilterNativeNavigation.contains("cards.filters.origin." + origin.rawValue, host: host) }
                 try MaterialFilterNativeNavigation.press("cards.filters.origin." + origin.rawValue, host: host)
             }
@@ -411,7 +464,7 @@ enum CardsNativeChecks {
         app.settings.features.knowledgeBase = false
         try NativeTabNavigation.press("cards.filters.button", in: host)
         try await wait(host, window) { MaterialFilterNativeNavigation.contains("cards.filters.apply", host: host) }
-        try await MaterialFilterNativeNavigation.add(L("Тема источника"), prefix: "cards.filters", host: host)
+        try await MaterialFilterNativeNavigation.add(L("Тема источника"), prefix: "cards.filters", host: host, field: "topic")
         try await wait(host, window) { MaterialFilterNativeNavigation.contains("cards.filters.topic.error", host: host) }
         try expect(!NativeTabNavigation.contains("cards.filters.error", in: host) && hasCount(5),
                    "Browsing a disabled topic catalog must show its error inside the draft without filtering cards")
@@ -423,7 +476,7 @@ enum CardsNativeChecks {
         app.settings.features = originalFeatures
         try NativeTabNavigation.press("cards.filters.button", in: host)
         try await wait(host, window) { MaterialFilterNativeNavigation.contains("cards.filters.apply", host: host) }
-        try await MaterialFilterNativeNavigation.add(L("Происхождение"), prefix: "cards.filters", host: host)
+        try await MaterialFilterNativeNavigation.add(L("Происхождение"), prefix: "cards.filters", host: host, field: "origin")
         try await wait(host, window) { MaterialFilterNativeNavigation.contains("cards.filters.origin.manual", host: host) }
         try expect(MaterialFilterNativeNavigation.contains("cards.filters.origin.ai", host: host)
                    && !MaterialFilterNativeNavigation.contains("cards.filters.origin.imported", host: host)
@@ -434,7 +487,7 @@ enum CardsNativeChecks {
         try await wait(host, window) { hasOrigin(.all) && hasCount(5) && !MaterialFilterNativeNavigation.contains("cards.filters.apply", host: host) }
         try NativeTabNavigation.press("cards.filters.button", in: host)
         try await wait(host, window) { MaterialFilterNativeNavigation.contains("cards.filters.apply", host: host) }
-        try await MaterialFilterNativeNavigation.add(L("Происхождение"), prefix: "cards.filters", host: host)
+        try await MaterialFilterNativeNavigation.add(L("Происхождение"), prefix: "cards.filters", host: host, field: "origin")
         try await wait(host, window) { MaterialFilterNativeNavigation.contains("cards.filters.origin.ai", host: host) }
         try MaterialFilterNativeNavigation.press("cards.filters.origin.manual", host: host)
         try MaterialFilterNativeNavigation.press("cards.filters.origin.ai", host: host)
@@ -454,7 +507,7 @@ enum CardsNativeChecks {
         }
         try NativeTabNavigation.press("cards.filters.button", in: host)
         try await wait(host, window) { MaterialFilterNativeNavigation.contains("cards.filters.apply", host: host) }
-        try await MaterialFilterNativeNavigation.add(L("Тип карточки"), prefix: "cards.filters", host: host)
+        try await MaterialFilterNativeNavigation.add(L("Тип карточки"), prefix: "cards.filters", host: host, field: "kind")
         try await wait(host, window) { MaterialFilterNativeNavigation.contains("cards.filters.kind.concept", host: host) }
         try MaterialFilterNativeNavigation.press("cards.filters.kind.concept", host: host)
         try MaterialFilterNativeNavigation.press("cards.filters.apply", host: host)
@@ -496,7 +549,7 @@ enum CardsNativeChecks {
         try await wait(host, window) { hasOrigin(.ai) && hasCount(1) }
         try NativeTabNavigation.press("cards.filters.button", in: host)
         try await wait(host, window) { MaterialFilterNativeNavigation.contains("cards.filters.apply", host: host) }
-        try await MaterialFilterNativeNavigation.add(L("Тип карточки"), prefix: "cards.filters", host: host)
+        try await MaterialFilterNativeNavigation.add(L("Тип карточки"), prefix: "cards.filters", host: host, field: "kind")
         try await wait(host, window) { MaterialFilterNativeNavigation.contains("cards.filters.kind.concept", host: host) }
         try MaterialFilterNativeNavigation.press("cards.filters.kind.concept", host: host)
         try MaterialFilterNativeNavigation.press("cards.filters.apply", host: host)

@@ -54,6 +54,38 @@ fn link_request(s: &Value, from: &crate::notes::CapturedNote, to: &crate::notes:
         "fromID":from.id,"toID":to.id,"action":"add"})
 }
 #[test]
+fn graph_limits_visible_nodes_after_preserving_saved_links() {
+    let root = tempfile::tempdir().unwrap();
+    setup(root.path());
+    let first = create(root.path(), "old-a", "Old decision");
+    let second = create(root.path(), "old-b", "Old follow-up");
+    assert_eq!(call(root.path(), "kb-graph", json!({})).unwrap()["total"], 2);
+    {
+        let connection = Connection::open(root.path().join(DATABASE)).unwrap();
+        assert!(!has_extension(&connection).unwrap(), "graph reads do not need to create KB tables");
+    }
+    let initial = snapshot(root.path(), &first.id);
+    call(root.path(), "kb-link-change", link_request(&initial, &first, &second)).unwrap();
+    let directory = crate::notes::directory(root.path()).unwrap();
+    {
+        let _lock = crate::notes::lock(&directory).unwrap();
+        let mut workspace = crate::notes::load(&directory).unwrap();
+        for index in 0..243 {
+            workspace.notes.push(serde_json::from_value(json!({
+                "id":format!("recent-{index}"), "createdAt":0.0,
+                "updatedAt":first.updated_at + 1.0, "title":"New note", "revision":1
+            })).unwrap());
+        }
+        crate::notes::persist(&directory, &workspace).unwrap();
+    }
+    let graph = call(root.path(), "kb-graph", json!({})).unwrap();
+    assert_eq!(graph["total"], 245);
+    assert_eq!(graph["nodes"].as_array().unwrap().len(), 240);
+    assert_eq!(graph["edges"], json!([{"sourceID":"note:old-a","targetID":"note:old-b"}]));
+    assert!(call(root.path(), "kb-graph", json!({"folderID":["bad"]})).is_err());
+}
+
+#[test]
 fn migration_backup_links_backlinks_replay_and_old_editor_preserve_data() {
     let root=tempfile::tempdir().unwrap(); setup(root.path());
     let a=create(root.path(),"a","Первая заметка");

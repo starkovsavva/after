@@ -825,6 +825,54 @@ fn folder_search_and_embeddings_respect_each_sources_effective_profile() {
 
 
 #[test]
+fn knowledge_page_questions_use_only_current_scoped_materials() {
+    let root = enabled_root();
+    atomic_json(&root.path().join("settings.json"), &json!({
+        "features":{"assistant":true,"cards":true,"tasks":true,"calendar":true,"knowledgeBase":true}
+    })).unwrap();
+    let dir = meeting(root.path());
+    let mut meta = safe_json(&dir.join("meta.json"), 1_048_576).unwrap();
+    meta["status"] = json!("ready");
+    atomic_json(&dir.join("meta.json"), &meta).unwrap();
+    atomic_json(&dir.join("transcript.json"), &json!({"segments":[{
+        "id":7,"start":7.0,"end":11.0,"text":"Пилот начинается в пятницу. CRM готова к запуску."
+    }]})).unwrap();
+    let folder = crate::folders::save(root.path(), crate::folders::Folder {
+        id: "restricted".into(), name: "Restricted".into(), revision: 0,
+        overrides: json!({"features":{"knowledgeBase":false}}),
+    }).unwrap();
+    let mut hidden = note(root.path(), "hidden", "Пилот запускается в понедельник.");
+    hidden.folder_id = Some(folder.id.clone());
+    crate::notes::save_note(root.path(), hidden).unwrap();
+    note(root.path(), "visible", "Пилот начинается в пятницу.");
+    task(root.path(), "Открыть доступ к пилоту");
+    let mut request = input("Когда начинается пилот?");
+    request["materialsOnly"] = json!(true);
+    request["calendar"] = calendar();
+    let answer = answer_with(root.path(), &request, |prompt| {
+        assert!(prompt["calendarCoverage"].is_null());
+        let sources = prompt["sources"].as_array().unwrap();
+        assert!(sources.iter().any(|source| source["noteID"] == "visible"));
+        assert!(sources.iter().all(|source| source["noteID"] != "hidden"));
+        assert!(sources.iter().all(|source| matches!(source["kind"].as_str(),
+            Some("note" | "meeting" | "transcript" | "summary"))));
+        Ok(one_answer(prompt, "transcript"))
+    }).unwrap();
+    assert_eq!(answer["sources"][0]["meetingID"], "meeting-one");
+    assert_eq!(answer["sources"][0]["segmentID"], 7);
+    assert_eq!(answer["sources"][0]["start"], 7.0);
+    request["query"] = json!("Что обновили для CRM");
+    let acronym = answer_with(root.path(), &request, |prompt| Ok(one_answer(prompt, "transcript"))).unwrap();
+    assert_eq!(acronym["sources"][0]["segmentID"], 7);
+    let citation = json!({"source":answer["sources"][0], "materialsOnly":true});
+    assert_eq!(validate_source(root.path(), &citation).unwrap()["valid"], true);
+    request["folderID"] = json!(folder.id);
+    assert!(answer_with(root.path(), &request, |_| panic!("disabled folder reached model")).is_err());
+    atomic_json(&root.path().join("settings.json"), &json!({"features":{"assistant":true}})).unwrap();
+    assert_eq!(validate_source(root.path(), &citation).unwrap()["valid"], false);
+}
+
+#[test]
 fn lookup_exposes_semantic_outcome_independently_of_lexical_results() {
     let root = enabled_root();
     note(root.path(), "semantic-status-note", "Пилот запускается в пятницу.");

@@ -23,7 +23,7 @@ PROFILES = {
 NATIVE = (
     "folders", "localization", "folder-jobs", "meeting-rename", "responsiveness", "contexts", "feature-ui", "pipeline", "chatgpt-auth", "chatgpt-ui", "recording", "recording-start", "recording-sessions", "corrections", "tasks", "task-workspace", "integrations", "trash", "themes", "typography", "guidance", "voice", "bug-report", "copy-transcript", "updates",
     "release-notes", "calendar", "calendar-workspace", "notes", "overview", "jobs", "navigation", "cards", "queue", "source-playback", "source-popover",
-    "assistant-read", "knowledge-links", "knowledge-topics", "agent-snapshot",
+    "assistant-read", "knowledge-links", "knowledge-topics", "knowledge-page", "project-brief", "knowledge-graph", "knowledge-graph-ai", "agent-snapshot",
 )
 
 

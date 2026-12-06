@@ -101,7 +101,7 @@ impl Executor {
                 lease: self.lease.clone(),
             };
             let report =
-                import_recovery::reconcile(&store, &*self.worker, after_job_id.as_deref())?;
+                import_recovery::reconcile(&store, self.worker.as_ref(), after_job_id.as_deref())?;
             return Ok(json!({"reconciliation":report}));
         }
         if matches!(request, Request::Recover {}) {
@@ -111,7 +111,7 @@ impl Executor {
             let mut cursor = None;
             let mut recovered = 0;
             loop {
-                let report = import_recovery::reconcile(&store, &*self.worker, cursor.as_deref())?;
+                let report = import_recovery::reconcile(&store, self.worker.as_ref(), cursor.as_deref())?;
                 recovered += report.published + report.interrupted + report.cancelled;
                 if !report.has_more {
                     break;
@@ -158,12 +158,13 @@ impl Executor {
             _ => bail!("Invalid queue claim reply"),
         };
         let control = Arc::new(ImportStop::default());
-        let stop = control.clone();
-        let worker = self.worker.clone();
-        let claimed = job.clone();
+        let stop = Arc::clone(&control);
+        let worker = Arc::clone(&self.worker);
+        let job = Arc::new(job);
+        let claimed = Arc::clone(&job);
         let thread = thread::Builder::new()
             .name("after-queued-import".into())
-            .spawn(move || import_execution::execute(&store, &*worker, &claimed, &stop));
+            .spawn(move || import_execution::execute(&store, worker.as_ref(), &claimed, &stop));
         match thread {
             Ok(thread) => {
                 self.active = Some(Active {
@@ -180,7 +181,7 @@ impl Executor {
                 return Err(error.into());
             }
         }
-        Ok(json!({"job":job}))
+        Ok(json!({"job":job.as_ref()}))
     }
 }
 impl Drop for Executor {

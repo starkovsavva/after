@@ -82,6 +82,7 @@ struct StudyCardContent: View {
                         }
                     }.buttonStyle(AfterSoftButtonStyle()).disabled(makingExample)
                         .accessibilityLabel(example == nil ? L("Придумать пример с этой карточкой") : L("Придумать другой пример с этой карточкой"))
+                        .accessibilityIdentifier("cards.example.generate")
                         .help(L("Создать пример с этой карточкой; исходная цитата сохранится"))
                     Spacer()
                 }
@@ -96,6 +97,7 @@ struct StudyCardContent: View {
                     VStack(alignment: .leading, spacing: 9) {
                         Text(exampleIsStale ? L("Пример до правки карточки") : L("Пример ИИ")).font(AppTypography.caption).foregroundStyle(Ink.accent)
                         Text(example.example).font(AppTypography.bodyStrong).lineSpacing(4).textSelection(.enabled)
+                            .accessibilityIdentifier("cards.example.result")
                         if !example.translation.isEmpty {
                             Text(example.translation).font(AppTypography.body).foregroundStyle(.secondary)
                                 .lineSpacing(4).textSelection(.enabled).accessibilityLabel(LF("Перевод примера: {0}", arguments: [String(describing: (example.translation))]))
@@ -167,6 +169,7 @@ struct StudyReviewBar: View {
             flipped = true
         }.buttonStyle(AfterSoftButtonStyle(.primary)).tint(Ink.actionFill)
             .keyboardShortcut(.space, modifiers: []).disabled(!enabled)
+            .accessibilityIdentifier("cards.review.show-answer")
             .help(L("Показать ответ · Пробел")).frame(minWidth: 180)
     }
     private func gradeButton(_ value: Int) -> some View {
@@ -178,6 +181,7 @@ struct StudyReviewBar: View {
             .keyboardShortcut(KeyEquivalent(Character(String(value))), modifiers: [])
             .help(gradeHelp(value))
             .accessibilityLabel(labels[value - 1] + ": " + descriptions[value - 1])
+            .accessibilityIdentifier("cards.review.rate.\(value)")
             .accessibilityHint(LF("Запланировать следующее повторение. Клавиша {0}.", arguments: [String(describing: (value))]))
     }
     private func gradeLabel(_ value: Int) -> some View {

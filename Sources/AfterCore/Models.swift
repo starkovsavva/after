@@ -146,7 +146,7 @@ public struct Summary: Codable {
     }
 }
 
-public struct SearchHit: Decodable, Identifiable, Hashable {
+public struct SearchHit: Decodable, Identifiable, Hashable, Sendable {
     public var id: String
     public var meetingID: String
     public var meetingTitle: String
@@ -162,9 +162,10 @@ public struct SearchHit: Decodable, Identifiable, Hashable {
     public var noteID: String? = nil
     public var noteRevision: Int? = nil
     public var noteKind: String? = nil
+    public var materialTitle: String? = nil
 }
 
-public struct SearchResponse: Decodable {
+public struct SearchResponse: Decodable, Sendable {
     public var hits: [SearchHit]
     public var total: Int
     public var truncated: Bool

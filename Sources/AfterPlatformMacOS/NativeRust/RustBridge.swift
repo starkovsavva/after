@@ -12,6 +12,12 @@ package final class RustBridge: @unchecked Sendable {
     private let release: Release
     package static let shared: Result<RustBridge, Error> = Result { try RustBridge() }
 
+    private struct Response<Value: Decodable>: Decodable {
+        let ok: Bool
+        let value: Value?
+        let error: String?
+    }
+
     private init() throws {
         let handle = try NativeLibraryIntegrity.openCoreLibrary()
         guard let request = dlsym(handle, "posle_request"), let free = dlsym(handle, "posle_free_string") else {
@@ -24,14 +30,7 @@ package final class RustBridge: @unchecked Sendable {
     }
 
     package func request(root: URL, command: String, arguments: [String: Any] = [:]) throws -> Data {
-        var input = arguments; input["root"] = root.path; input["command"] = command
-        let data = try JSONSerialization.data(withJSONObject: input, options: [.sortedKeys])
-        let string = String(decoding: data, as: UTF8.self)
-        let response: Data = try string.withCString { pointer in
-            guard let output = invoke(pointer) else { throw AppError.message(L("Rust-ядро вернуло пустой ответ")) }
-            defer { release(output) }
-            return Data(String(cString: output).utf8)
-        }
+        let response = try rawResponse(root: root, command: command, arguments: arguments)
         guard let envelope = try JSONSerialization.jsonObject(with: response) as? [String: Any] else {
             throw AppError.message(L("Некорректный ответ Rust-ядра"))
         }
@@ -40,8 +39,34 @@ package final class RustBridge: @unchecked Sendable {
         }
         return try JSONSerialization.data(withJSONObject: envelope["value"] ?? NSNull(), options: [.fragmentsAllowed])
     }
+
+    package func request<Value: Decodable>(root: URL, command: String, arguments: [String: Any] = [:],
+                                            as type: Value.Type) throws -> Value {
+        let response = try rawResponse(root: root, command: command, arguments: arguments)
+        let envelope = try JSONDecoder().decode(Response<Value>.self, from: response)
+        guard envelope.ok else { throw AppError.message(envelope.error ?? L("Ошибка ядра библиотеки")) }
+        guard let value = envelope.value else { throw AppError.message(L("Некорректный ответ Rust-ядра")) }
+        return value
+    }
+
+    private func rawResponse(root: URL, command: String, arguments: [String: Any]) throws -> Data {
+        var input = arguments; input["root"] = root.path; input["command"] = command
+        let data = try JSONSerialization.data(withJSONObject: input, options: [.sortedKeys])
+        let string = String(decoding: data, as: UTF8.self)
+        return try string.withCString { pointer in
+            guard let output = invoke(pointer) else { throw AppError.message(L("Rust-ядро вернуло пустой ответ")) }
+            // Transfer the buffer to Data and keep Rust responsible for freeing it.
+            return Data(bytesNoCopy: UnsafeMutableRawPointer(output), count: strlen(output),
+                        deallocator: .custom { [release] pointer, _ in
+                release(pointer.assumingMemoryBound(to: CChar.self))
+            })
+        }
+    }
     package func read(root: URL, url: URL) throws -> Data {
         try request(root: root, command: "read", arguments: ["path": relative(root: root, url: url)])
+    }
+    package func read<Value: Decodable>(root: URL, url: URL, as type: Value.Type) throws -> Value {
+        try request(root: root, command: "read", arguments: ["path": relative(root: root, url: url)], as: type)
     }
     package func write<T: Encodable>(root: URL, url: URL, value: T) throws {
         let encoded = try JSONEncoder().encode(value)

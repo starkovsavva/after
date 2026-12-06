@@ -161,6 +161,20 @@ pub fn resolve(
         Some(id) => folder_id_for_meeting(&data, id),
         None => folder_id,
     };
+    let path = root.join("settings.json");
+    let settings = if path.exists() {
+        crate::storage::regular_json(&path)?
+    } else {
+        json!({})
+    };
+    profile_from_snapshot(&data, id, settings)
+}
+
+pub(crate) fn profile_from_snapshot(
+    data: &NotesWorkspace,
+    id: Option<&str>,
+    mut effective: Value,
+) -> Result<ProfileSnapshot> {
     let folder = id
         .map(|id| {
             data.folders
@@ -172,12 +186,6 @@ pub fn resolve(
     let overrides = folder
         .map(|f| f.overrides.clone())
         .unwrap_or_else(empty_object);
-    let path = root.join("settings.json");
-    let mut effective = if path.exists() {
-        crate::storage::regular_json(&path)?
-    } else {
-        json!({})
-    };
     apply_overrides(&mut effective, &overrides)?;
     // Normalize absent fields through the same defaults used by inference.
     // First saving unrelated UI preferences must not invalidate a queued job.

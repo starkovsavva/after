@@ -20,7 +20,7 @@ public struct KnowledgeParagraph: Codable, Hashable {
     public init(text: String, sourceIDs: [String] = []) { self.text = text; self.sourceIDs = sourceIDs }
 }
 
-public struct KnowledgeSource: Codable, Hashable, Identifiable {
+public struct KnowledgeSource: Codable, Hashable, Identifiable, Sendable {
     public var id: String
     public var kind: String
     public var title: String
@@ -29,6 +29,8 @@ public struct KnowledgeSource: Codable, Hashable, Identifiable {
     public var noteID: String?
     public var meetingID: String?
     public var segmentID: Int?
+    /// Seconds from the start of the corresponding meeting recording, when known.
+    public var start: Double?
     public var itemIndex: Int?
     public var cardID: String?
     public var eventID: String?
@@ -38,13 +40,13 @@ public struct KnowledgeSource: Codable, Hashable, Identifiable {
     public var lineEnd: Int?
     public var sourceFingerprint: String
     public init(id: String, kind: String, title: String, excerpt: String, taskID: String? = nil,
-                noteID: String? = nil, meetingID: String? = nil, segmentID: Int? = nil,
+                noteID: String? = nil, meetingID: String? = nil, segmentID: Int? = nil, start: Double? = nil,
                 itemIndex: Int? = nil, cardID: String? = nil, eventID: String? = nil,
                 materialID: String? = nil, relativePath: String? = nil, lineStart: Int? = nil, lineEnd: Int? = nil,
                 sourceFingerprint: String) {
         self.id = id; self.kind = kind; self.title = title; self.excerpt = excerpt
         self.taskID = taskID; self.noteID = noteID; self.meetingID = meetingID
-        self.segmentID = segmentID; self.itemIndex = itemIndex; self.cardID = cardID
+        self.segmentID = segmentID; self.start = start; self.itemIndex = itemIndex; self.cardID = cardID
         self.materialID = materialID; self.relativePath = relativePath; self.lineStart = lineStart; self.lineEnd = lineEnd
         self.eventID = eventID; self.sourceFingerprint = sourceFingerprint
     }

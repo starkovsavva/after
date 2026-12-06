@@ -11,7 +11,7 @@ struct NotesRefreshSnapshot {
 
     static func load(root: URL, includeTasks: Bool, selectedTaskID: String?) throws -> Self {
         let bridge = try RustBridge.shared.get()
-        let workspace = try JSONDecoder().decode(NotesWorkspace.self, from: bridge.request(root: root, command: "notes-list"))
+        let workspace = try bridge.request(root: root, command: "notes-list", as: NotesWorkspace.self)
         guard includeTasks else { return Self(workspace: workspace) }
         let tasks = try JSONDecoder().decode(LibraryTasksResponse.self, from: bridge.request(root: root, command: "notes-tasks")).tasks
         let metadata = try JSONDecoder().decode(TaskWorkspacesResponse.self, from: bridge.request(root: root, command: "task-list", arguments: ["includeDetails": false]))

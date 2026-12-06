@@ -20,6 +20,12 @@ struct JobConfiguration: Codable {
     /// Explicit recovery creates a new operation; old attempts stay in history.
     var restartOfJobID: String? = nil
 
+    var isKnowledgeBaseQuestion: Bool {
+        guard command == "voice-plan", let input,
+              let request = try? JSONSerialization.jsonObject(with: input) as? [String: Any] else { return false }
+        return request["questionOnly"] as? Bool == true && request["materialsOnly"] as? Bool == true
+    }
+
     /// Speech keeps its separate API-key billing path even when summaries use ChatGPT.
     var chatGPTPlanAccountID: String? {
         guard settings.mode == "cloud", settings.cloudProvider == "chatgpt",
@@ -56,7 +62,7 @@ struct BackgroundJob: Decodable, Identifiable {
                 "У фоновой операции нет сохранённого профиля папки."].contains { message.hasPrefix($0) }
     }
     var canReopenVoiceCommand: Bool {
-        kind == "voice-plan" && config.command == "voice-plan" && config.input != nil
+        kind == "voice-plan" && config.command == "voice-plan" && config.input != nil && !config.isKnowledgeBaseQuestion
             && (hasProfileFailure || (["failed", "interrupted"].contains(state) && message.hasPrefix("Данные изменились после постановки в очередь.")))
     }
     static let changedNoteSourceMessage = "Исходная заметка или запись изменились. Запустите дополнение заново с текущими данными."

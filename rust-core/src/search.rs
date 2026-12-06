@@ -15,7 +15,7 @@ use std::path::Path;
 use std::time::Duration;
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
-const INDEX_VERSION: i64 = 4;
+const INDEX_VERSION: i64 = 5;
 const MAX_META: u64 = 1_048_576;
 const MAX_SUMMARY: u64 = 8 * 1_048_576;
 const MAX_TRANSCRIPT: u64 = 64 * 1_048_576;
@@ -42,7 +42,7 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 fn stamp(path: &Path) -> String { crate::platform_fs::stamp(path) }
-fn source_stamp(directory: &Path) -> String {
+pub(crate) fn source_stamp(directory: &Path) -> String {
     ["meta.json", "transcript.json", "summary.json"].iter().map(|name| format!("{name}:{}", stamp(&directory.join(name))))
         .collect::<Vec<_>>().join("|")
 }
@@ -233,7 +233,7 @@ fn initialize(connection: &Connection) -> Result<()> {
     if version != INDEX_VERSION {
         connection.execute_batch("BEGIN IMMEDIATE; DROP TABLE IF EXISTS documents_fts; DROP TABLE IF EXISTS documents; DROP TABLE IF EXISTS sources; COMMIT;")?;
     }
-    connection.execute_batch("CREATE TABLE IF NOT EXISTS sources (meeting_id TEXT PRIMARY KEY, stamp TEXT NOT NULL, warnings TEXT NOT NULL, library_kind TEXT NOT NULL);
+    connection.execute_batch("CREATE TABLE IF NOT EXISTS sources (meeting_id TEXT PRIMARY KEY, stamp TEXT NOT NULL, warnings TEXT NOT NULL, library_kind TEXT NOT NULL, meeting_status TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS documents (
         rowid INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, meeting_id TEXT NOT NULL, title TEXT NOT NULL,
         created_at REAL NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, refs TEXT NOT NULL,
@@ -334,7 +334,8 @@ fn sync(connection: &mut Connection, root: &Path, lexicon: &Lexicon) -> Result<V
             let rowid = transaction.last_insert_rowid();
             transaction.execute("INSERT INTO documents_fts(rowid,body,stems) VALUES(?1,?2,?3)", params![rowid,body,stems])?;
         }
-        transaction.execute("INSERT INTO sources(meeting_id,stamp,warnings,library_kind) VALUES(?1,?2,?3,?4)",params![id,before,serde_json::to_string(&meeting_warnings)?,meta["libraryKind"].as_str().unwrap_or("")])?;
+        transaction.execute("INSERT INTO sources(meeting_id,stamp,warnings,library_kind,meeting_status) VALUES(?1,?2,?3,?4,?5)",
+            params![id,before,serde_json::to_string(&meeting_warnings)?,meta["libraryKind"].as_str().unwrap_or(""),meta["status"].as_str().unwrap_or("")])?;
         seen.insert(id);
         warnings.extend(meeting_warnings);
     }
@@ -373,6 +374,12 @@ pub fn search(root: &Path, query: &str, scope: &str, limit: usize) -> Result<Val
     Ok(search_batch(root, &[(query.into(), scope.into(), limit)])?.remove(0))
 }
 
+#[cfg(unix)]
+pub fn search_in_folder(root: &Path, query: &str, scope: &str, limit: usize, folder_id: &str) -> Result<Value> {
+    crate::folders::resolve(root, None, Some(folder_id))?;
+    Ok(search_batch_scoped(root, &[(query.into(), scope.into(), limit)], Some(folder_id), true)?.remove(0))
+}
+
 struct SearchRequest {
     query: String,
     scope: String,
@@ -389,7 +396,7 @@ fn empty_result() -> Value {
 /// returned values follow request order; the lock is released before returning
 /// evidence to the caller, including callers that subsequently invoke a model.
 pub(crate) fn search_batch(root: &Path, requests: &[(String, String, usize)]) -> Result<Vec<Value>> {
-    search_batch_scoped(root, requests, None)
+    search_batch_scoped(root, requests, None, true)
 }
 
 /// The portable library client uses the same FTS index and ranking. Canonical
@@ -397,15 +404,27 @@ pub(crate) fn search_batch(root: &Path, requests: &[(String, String, usize)]) ->
 /// Cards and task notes remain outside this first client capability boundary.
 pub fn search_library(root: &Path, query: &str, folder_id: Option<&str>, limit: usize) -> Result<Value> {
     if let Some(id) = folder_id { crate::folders::resolve(root, None, Some(id))?; }
-    Ok(search_batch_scoped(root, &[(query.into(), "library".into(), limit)], folder_id)?.remove(0))
+    Ok(search_batch_scoped(root, &[(query.into(), "library".into(), limit)], folder_id, true)?.remove(0))
 }
 
-fn search_batch_scoped(root: &Path, requests: &[(String, String, usize)], folder_id: Option<&str>) -> Result<Vec<Value>> {
+/// Match saved notes and processed meetings whose profiles enable the Knowledge Base.
+#[cfg(unix)]
+pub(crate) fn search_knowledge_batch(
+    root: &Path, queries: &[(String, usize)], folder_id: Option<&str>, include_manual_notes: bool
+) -> Result<Vec<Value>> {
+    if let Some(id) = folder_id { crate::folders::resolve(root, None, Some(id))?; }
+    let requests = queries.iter().map(|(query, limit)| (query.clone(), "knowledge".into(), *limit)).collect::<Vec<_>>();
+    search_batch_scoped(root, &requests, folder_id, include_manual_notes)
+}
+
+fn search_batch_scoped(
+    root: &Path, requests: &[(String, String, usize)], folder_id: Option<&str>, include_manual_notes: bool
+) -> Result<Vec<Value>> {
     ensure!(root.is_absolute(), "Папка данных должна иметь абсолютный путь");
     let lexicon = Lexicon::new();
     // Validate the complete batch before opening or updating the derived index.
     let requests = requests.iter().map(|(query, scope, limit)| {
-        ensure!(["all","notes","transcript","cards","meetings","library"].contains(&scope.as_str()), "Неизвестная область поиска");
+        ensure!(["all","notes","transcript","cards","meetings","library","knowledge","meeting-titles","captured-notes","manual-tasks"].contains(&scope.as_str()), "Неизвестная область поиска");
         let (expression, terms) = lexicon.query(query)?;
         Ok(SearchRequest { query: query.clone(), scope: scope.clone(), limit: (*limit).clamp(1, 100), expression, terms })
     }).collect::<Result<Vec<_>>>()?;
@@ -429,7 +448,7 @@ fn search_batch_scoped(root: &Path, requests: &[(String, String, usize)], folder
     let transaction = connection.transaction()?;
     let results = requests.iter().map(|request| {
         if request.expression.is_empty() { return Ok(empty_result()); }
-        query_index(&transaction, root, request, &lexicon, warnings.clone(), folder_id)
+        query_index(&transaction, root, request, &lexicon, warnings.clone(), folder_id, include_manual_notes)
     }).collect::<Result<Vec<_>>>()?;
     transaction.commit()?;
     Ok(results)
@@ -438,19 +457,29 @@ fn search_batch_scoped(root: &Path, requests: &[(String, String, usize)], folder
 fn profile_visibility(connection:&Connection,root:&Path)->Result<crate::ai_config::FeatureResolver> {
     let profiles=crate::ai_config::FeatureResolver::new(root)?;
     let ids=connection.prepare("SELECT meeting_id FROM sources")?.query_map([],|row|row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    connection.execute_batch("CREATE TEMP TABLE IF NOT EXISTS profile_visibility(meeting_id TEXT PRIMARY KEY,cards INTEGER NOT NULL,semantic INTEGER NOT NULL,folder_id TEXT); DELETE FROM profile_visibility;")?;
+    connection.execute_batch("CREATE TEMP TABLE IF NOT EXISTS profile_visibility(meeting_id TEXT PRIMARY KEY,cards INTEGER NOT NULL,semantic INTEGER NOT NULL,knowledge INTEGER NOT NULL,folder_id TEXT); DELETE FROM profile_visibility;")?;
     for id in ids {
         let features=profiles.features_for(&json!({"meetingID":id}))?;
         let folder_id=profiles.folder_for(&json!({"meetingID":id}))?;
-        connection.execute("INSERT INTO profile_visibility(meeting_id,cards,semantic,folder_id) VALUES(?1,?2,?3,?4)",params![id,features.cards,features.semantic_search,folder_id])?;
+        connection.execute("INSERT INTO profile_visibility(meeting_id,cards,semantic,knowledge,folder_id) VALUES(?1,?2,?3,?4,?5)",
+            params![id,features.cards,features.semantic_search,features.knowledge_base,folder_id])?;
     }
     Ok(profiles)
 }
-fn query_index(connection: &Connection, root: &Path, request: &SearchRequest, lexicon: &Lexicon, mut warnings: Vec<String>, folder_id: Option<&str>) -> Result<Value> {
+fn query_index(connection: &Connection, root: &Path, request: &SearchRequest, lexicon: &Lexicon,
+    mut warnings: Vec<String>, folder_id: Option<&str>, include_manual_notes: bool
+) -> Result<Value> {
     let SearchRequest { query, scope, limit, expression, terms } = request;
     let scope_filter = match scope.as_str() {
         "notes" => "d.kind IN ('overview','item')", "transcript" => "d.kind='transcript'",
-        "cards" => "d.kind='card'", "meetings" => "d.kind='title'", "library" => "d.kind IN ('title','overview','item','transcript') AND NOT EXISTS (SELECT 1 FROM sources s WHERE s.meeting_id=d.meeting_id AND s.library_kind='cards')", _=>"1=1",
+        "cards" => "d.kind='card'", "meetings" => "d.kind='title'",
+        "meeting-titles" => "d.kind='title' AND NOT EXISTS (SELECT 1 FROM sources s WHERE s.meeting_id=d.meeting_id AND s.library_kind='cards')",
+        "captured-notes" | "manual-tasks" => "0",
+        "library" => "d.kind IN ('title','overview','item','transcript') AND NOT EXISTS (SELECT 1 FROM sources s WHERE s.meeting_id=d.meeting_id AND s.library_kind='cards')",
+        "knowledge" => "d.kind IN ('title','overview','item','transcript') AND EXISTS (
+            SELECT 1 FROM sources s JOIN profile_visibility p ON p.meeting_id=s.meeting_id
+            WHERE s.meeting_id=d.meeting_id AND s.library_kind<>'cards' AND s.meeting_status IN ('ready','transcribed') AND p.knowledge=1)",
+        _ => "1=1",
     };
     let profiles=profile_visibility(connection,root)?;
     // Per-folder visibility is applied before COUNT/LIMIT; originals stay indexed.
@@ -467,11 +496,16 @@ fn query_index(connection: &Connection, root: &Path, request: &SearchRequest, le
             "segmentIDs":serde_json::from_str::<Vec<u64>>(&refs).unwrap_or_default(),"start":row.get::<_,Option<f64>>(7)?,
             "itemIndex":row.get::<_,Option<i64>>(8)?,"cardID":row.get::<_,Option<String>>(9)?,"sourceFingerprint":row.get::<_,String>(10)?}))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
-    if ["all","notes","library"].contains(&scope.as_str()) {
+    if include_manual_notes && ["all","notes","library","knowledge","captured-notes","manual-tasks"].contains(&scope.as_str()) {
         let manual = match crate::notes::search_hits(root,query) {
             Ok(hits)=>hits.into_iter()
                 .filter(|hit| profiles.in_scope(hit,&json!({"folderID":folder_id})))
-                .filter(|hit| hit["noteKind"] != "task" || (scope != "library" && profiles.features_for(hit).is_ok_and(|f|f.tasks)))
+                .filter(|hit| match scope.as_str() {
+                    "knowledge" => hit["noteKind"] == "note" && profiles.features_for(hit).is_ok_and(|features| features.knowledge_base),
+                    "captured-notes" => hit["noteKind"] == "note",
+                    "manual-tasks" => hit["noteKind"] == "task" && profiles.features_for(hit).is_ok_and(|f|f.tasks),
+                    _ => hit["noteKind"] != "task" || (scope != "library" && profiles.features_for(hit).is_ok_and(|f|f.tasks)),
+                })
                 .collect::<Vec<_>>(),
             Err(_)=>{ warnings.push("Ручные заметки недоступны для поиска. Проверьте библиотеку заметок.".into()); vec![] }
         };
@@ -552,6 +586,102 @@ mod tests {
         let docs=embedding_corpus(root.path()).unwrap();assert!(!docs.is_empty());assert!(docs.iter().all(|d|d["meetingID"]==a["meeting"]["id"]));
         let mut enabled=hidden;enabled.overrides=json!({"features":{"cards":true,"semanticSearch":true}});crate::folders::save(root.path(),enabled).unwrap();
         let found=search(root.path(),"contrast","all",20).unwrap();assert_eq!(found["total"],4);assert!(found["hits"].as_array().unwrap().iter().any(|h|h["meetingID"]==b["meeting"]["id"]));
+    }
+
+    #[test]
+    fn jarvis_lexical_search_counts_only_matching_folders_and_source_types() {
+        let root = enabled_root();
+        let path = root.path();
+        for id in ["included", "other"] {
+            crate::folders::save(path, crate::folders::Folder { id: id.into(), name: id.into(), revision: 0,
+                overrides: json!({}) }).unwrap();
+            let meeting_id = format!("meeting-{id}");
+            let dir = meeting(path, &meeting_id, "Orchid meeting");
+            transcript(&dir, "The orchid order was approved");
+            crate::folders::assign_meeting(path, &meeting_id, Some(id), 0).unwrap();
+            for kind in ["note", "task"] {
+                crate::request(&json!({"root":path,"command":"note-save","note":{
+                    "id":format!("{kind}-{id}"),"createdAt":123.0,"updatedAt":123.0,
+                    "folderID":id,"kind":kind,"text":"The orchid order form"
+                }})).unwrap();
+            }
+        }
+        crate::cards::dispatch(path, &json!({"command":"card-save","front":"Orchid","back":"Flower",
+            "newDeckTitle":"Orchid deck","folderID":"included"})).unwrap();
+
+        for (scope, id) in [("meeting-titles", "meeting-included:title"), ("transcript", "meeting-included:segment-7"),
+                            ("captured-notes", "manual:note-included"), ("manual-tasks", "manual:task-included")] {
+            let found = search_in_folder(path, "orchid", scope, 1, "included").unwrap();
+            assert_eq!(found["total"], 1, "{scope}");
+            assert_eq!(found["truncated"], false, "{scope}");
+            assert_eq!(found["hits"][0]["id"], id);
+        }
+        let included = search_in_folder(path, "orchid", "all", 1, "included").unwrap();
+        assert_eq!(included["total"], 6);
+        assert_eq!(included["truncated"], true);
+        assert_eq!(search(path, "orchid", "all", 20).unwrap()["total"], 10);
+        assert!(search_in_folder(path, "orchid", "all", 20, "missing").is_err());
+    }
+
+    #[test]
+    fn knowledge_material_search_respects_folder_profile_and_processed_state() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        atomic_json(&path.join("settings.json"), &json!({"features":{"knowledgeBase":true,"tasks":true}})).unwrap();
+        for (id, enabled) in [("included", true), ("other", true), ("disabled", false)] {
+            crate::folders::save(path, crate::folders::Folder { id: id.into(), name: id.into(), revision: 0,
+                overrides: json!({"features":{"knowledgeBase":enabled}}) }).unwrap();
+        }
+        for (id, folder, status) in [
+            ("pilot-meeting", "included", "transcribed"), ("other-meeting", "other", "ready"),
+            ("disabled-meeting", "disabled", "ready"), ("imported-meeting", "included", "imported"),
+        ] {
+            let directory = path.join("meetings").join(id);
+            atomic_json(&directory.join("meta.json"), &json!({
+                "id":id, "title":id, "createdAt":123.0, "source":"source.mp3", "status":status
+            })).unwrap();
+            transcript(&directory, "The orchid order was approved");
+            crate::folders::assign_meeting(path, id, Some(folder), 0).unwrap();
+        }
+        for (id, folder, kind) in [("pilot-note", "included", "note"), ("hidden-note", "disabled", "note"), ("task", "included", "task")] {
+            crate::request(&json!({"root":path,"command":"note-save","note":{
+                "id":id,"createdAt":123.0,"updatedAt":123.0,"folderID":folder,"kind":kind,"text":"The orchid order form"
+            }})).unwrap();
+        }
+
+        // Existing libraries already have a v4 cache without meeting status.
+        // Replacing the derived schema must still return original sources.
+        let cache = path.join("cache/search");
+        private_directory(&cache).unwrap();
+        let old_index = Connection::open(cache.join("index.sqlite")).unwrap();
+        old_index.execute_batch("PRAGMA user_version=4;
+            CREATE TABLE sources (meeting_id TEXT PRIMARY KEY, stamp TEXT NOT NULL, warnings TEXT NOT NULL, library_kind TEXT NOT NULL);
+        ").unwrap();
+        drop(old_index);
+        let search = |folder: Option<&str>, limit| {
+            search_knowledge_batch(path, &[("orchid".into(), limit)], folder, true).unwrap().remove(0)
+        };
+        let scoped = search(Some("included"), 60);
+        assert_eq!(scoped["total"], 2);
+        assert!(scoped["hits"].as_array().unwrap().iter().any(|hit| hit["id"] == "manual:pilot-note"));
+        let passage = scoped["hits"].as_array().unwrap().iter().find(|hit| hit["id"] == "pilot-meeting:segment-7").unwrap();
+        assert_eq!(passage["segmentIDs"], json!([7]));
+        assert_eq!(passage["start"], 12.5);
+        let limited = search(Some("included"), 1);
+        assert_eq!(limited["total"], 2);
+        assert_eq!(limited["truncated"], true);
+        assert_eq!(search(None, 60)["total"], 3);
+        let meetings_only = search_knowledge_batch(path, &[("orchid".into(), 1)], Some("included"), false).unwrap();
+        assert_eq!(meetings_only[0]["total"], 1);
+        assert_eq!(meetings_only[0]["hits"][0]["id"], "pilot-meeting:segment-7");
+
+        let folder = crate::folders::resolve(path, None, Some("included")).unwrap();
+        let mut settings = folder.overrides;
+        settings["features"]["knowledgeBase"] = json!(false);
+        crate::folders::save(path, crate::folders::Folder {
+            id:"included".into(), name:"included".into(), revision:1, overrides:settings,
+        }).unwrap();
+        assert_eq!(search(Some("included"), 60)["total"], 0);
     }
     #[test]
     fn batch_matches_single_searches_and_synchronizes_once() {

@@ -15,7 +15,49 @@ struct CoreChecks {
         precondition(value(), "Line \(line): \(message)")
         #endif
     }
+
+    private static func checkKnowledgeGraphLayout() {
+        typealias Edge = KnowledgeGraphLayout.Edge
+        let empty = KnowledgeGraphLayout.make(nodeIDs: [], edges: [])
+        expect(empty.bounds.size.width == 0 && empty.bounds.size.height == 0 && empty.positions.isEmpty, "empty graph has no occupied area")
+        let nodes = ["note:a", "meeting:b", "topic:one", "note:c", "meeting:d", "note:unlinked"]
+        let edges = [Edge(source: "note:a", target: "topic:one"), Edge(source: "topic:one", target: "meeting:b"),
+                     Edge(source: "note:c", target: "meeting:d")]
+        let layout = KnowledgeGraphLayout.make(nodeIDs: nodes, edges: edges)
+        let reordered = KnowledgeGraphLayout.make(nodeIDs: Array(nodes.reversed()) + [nodes[0]], edges:
+            edges.reversed().map { Edge(source: $0.target, target: $0.source) } + edges + [
+                Edge(source: "note:a", target: "note:a"), Edge(source: "note:unlinked", target: "deleted")
+            ])
+        expect(layout.positions.mapValues { [$0.x, $0.y] } == reordered.positions.mapValues { [$0.x, $0.y] },
+               "input order and duplicate or invalid links must not move nodes")
+        func contains(_ bounds: CGRect, _ point: CGPoint) -> Bool {
+            point.x >= bounds.origin.x && point.x < bounds.origin.x + bounds.size.width
+                && point.y >= bounds.origin.y && point.y < bounds.origin.y + bounds.size.height
+        }
+        expect(layout.positions.count == nodes.count && layout.positions.values.allSatisfy { contains(layout.bounds, $0) },
+               "every visible vertex, including isolates, fits inside the scene bounds")
+        func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat { hypot(a.x - b.x, a.y - b.y) }
+        if let isolated = layout.positions["note:unlinked"], let linked = layout.positions["meeting:d"] {
+            expect(distance(isolated, linked) > 60, "unrelated components have a visible gap")
+        }
+
+        let denseNodes = (0..<80).map { "note:\($0)" }
+        var denseEdges: [Edge] = []
+        for (index, node) in denseNodes.enumerated() {
+            denseEdges.append(contentsOf: denseNodes.dropFirst(index + 1).map { Edge(source: node, target: $0) })
+        }
+        let dense = KnowledgeGraphLayout.make(nodeIDs: denseNodes, edges: denseEdges)
+        let points = Array(dense.positions.values)
+        expect(points.count == denseNodes.count && points.allSatisfy { contains(dense.bounds, $0) }, "dense graph retains every vertex")
+        expect(max(dense.bounds.size.width, dense.bounds.size.height) < 1_000, "dense layout stays compact enough to fit")
+        for (index, point) in points.enumerated() {
+            expect(points.dropFirst(index + 1).allSatisfy { distance(point, $0) >= 41.99 }, "dense vertices remain separately selectable")
+        }
+        print("PASS: deterministic knowledge graph packing and dense-node separation")
+    }
+
     static func main() throws {
+        checkKnowledgeGraphLayout()
         // Swift String equality treats canonically equivalent Unicode as equal;
         // the Rust profile guard and fingerprints compare the actual bytes.
         let unicodeJSON = ["text": "й ё café и\u{306} е\u{308} e\u{301} 🧑🏽‍💻 𐐷 \" \\ / \n\t\u{0}", "й": "ё"]

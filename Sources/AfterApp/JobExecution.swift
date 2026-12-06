@@ -55,7 +55,7 @@ extension AppStore {
         case "finalize": label = "Подготовка MP3"
         case "summarize": label = "Конспект"
         case "example": label = "Пример к карточке"
-        case "voice-plan": label = "Голосовое поручение"
+        case "voice-plan": label = configuration.isKnowledgeBaseQuestion ? "Вопрос по базе знаний" : "Голосовое поручение"
         case "dictate": label = "Диктовка поручения"
         default: label = "Дополнение заметки"
         }
@@ -185,7 +185,8 @@ extension AppStore {
         guard var request = try JSONSerialization.jsonObject(with: input) as? [String: Any] else {
             throw AppError.message(L("Не удалось прочитать запрос голосового поручения."))
         }
-        if !isPreview, effectiveSettings(for: config.profileMeetingID, folderID: config.folderID).features.semanticSearch {
+        if !config.isKnowledgeBaseQuestion, !isPreview,
+           effectiveSettings(for: config.profileMeetingID, folderID: config.folderID).features.semanticSearch {
             struct SemanticSettings: Decodable { var config: SemanticSearchConfiguration; var fingerprint: String }
             let data = try RustBridge.shared.get().request(root: root, command: "semantic-config")
             let envelope = try JSONDecoder().decode(SemanticSettings.self, from: data)
@@ -200,11 +201,13 @@ extension AppStore {
                 throw AppError.message(L("Нет вопроса помощнику."))
             }
             let now = Date()
-            let resolved = (request["query"] as? String).map { question + "\n" + $0 } ?? question
-            let snapshot = calendar.knowledgeSnapshot(question: resolved, now: now)
             request["now"] = now.timeIntervalSince1970
             request["timeZoneOffsetMinutes"] = TimeZone.current.secondsFromGMT(for: now) / 60
-            request["calendar"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot))
+            if request["materialsOnly"] as? Bool != true {
+                let resolved = (request["query"] as? String).map { question + "\n" + $0 } ?? question
+                let snapshot = calendar.knowledgeSnapshot(question: resolved, now: now)
+                request["calendar"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot))
+            }
         }
         return try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
     }
@@ -221,7 +224,7 @@ extension AppStore {
         try validateJobRevision(job)
         let snapshot = config.settings
         var usesLocalRuntime = job.resource == "local-heavy" || ["transcribe", "diarize", "finalize", "dictate"].contains(config.command)
-        if config.command == "voice-plan", !isPreview, availableFeatures.semanticSearch {
+        if config.command == "voice-plan", !config.isKnowledgeBaseQuestion, !isPreview, availableFeatures.semanticSearch {
             struct SemanticSettings: Decodable { var config: SemanticSearchConfiguration }
             let data = try RustBridge.shared.get().request(root: root, command: "semantic-config")
             let semantic = try JSONDecoder().decode(SemanticSettings.self, from: data).config

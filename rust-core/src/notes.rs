@@ -337,10 +337,15 @@ pub fn search_hits(root:&Path,query:&str) -> Result<Vec<Value>> {
     for raw in result["notes"].as_array().context("Нет результатов заметок")? {
         let note:CapturedNote=serde_json::from_value(raw.clone())?;
         let title=if let Some(id)=note.meeting_id.as_deref() { meetings.iter().find(|m|m["id"].as_str()==Some(id)).and_then(|m|m["title"].as_str()).unwrap_or("Встреча недоступна") } else { "Входящие заметки" };
+        let material_title = match note.title.trim() {
+            "" => note.text.lines().map(str::trim).find(|line| !line.is_empty())
+                .map(|line| line.chars().take(240).collect::<String>()),
+            explicit => Some(explicit.to_owned()),
+        };
         let content=format!("{} {} {} {} {} {} {} {}",note.title,note.folder,note.tags.join(" "),note.text,note.owner,note.due,note.source_url,note.attachments.iter().map(|a|format!("{} {}",a.name,a.extracted_text)).collect::<Vec<_>>().join(" "));
         let snippet=crate::search::query_excerpt(&content,query)?;
         hits.push(json!({"id":format!("manual:{}",note.id),"meetingID":note.meeting_id.clone().unwrap_or_default(),"meetingTitle":title,
-            "createdAt":note.created_at,"kind":"manual","noteKind":note.kind,"text":note.text,"snippet":snippet,"segmentIDs":[],"itemIndex":null,"cardID":null,
+            "materialTitle":material_title,"createdAt":note.created_at,"kind":"manual","noteKind":note.kind,"text":note.text,"snippet":snippet,"segmentIDs":[],"itemIndex":null,"cardID":null,
             "start":note.timestamp,"sourceFingerprint":format!("note:{}",note.revision),"noteID":note.id,"noteRevision":note.revision}));
     }
     Ok(hits)

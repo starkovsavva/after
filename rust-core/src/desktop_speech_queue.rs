@@ -252,11 +252,12 @@ impl Executor {
             JobReply::Claimed(None) => return Ok(json!({"job":null})),
             _ => bail!("Invalid speech claim reply"),
         };
-        let lease = self.lease.clone();
-        let worker = self.worker.clone();
-        let claimed = job.clone();
+        let lease = Arc::clone(&self.lease);
+        let worker = Arc::clone(&self.worker);
+        let job = Arc::new(job);
+        let claimed = Arc::clone(&job);
         let control = Arc::new(AttemptStop::default());
-        let stop = control.clone();
+        let stop = Arc::clone(&control);
         let task = thread::Builder::new()
             .name("after-queued-speech".into())
             .spawn(move || {
@@ -265,7 +266,7 @@ impl Executor {
                     kind: speech_jobs::KIND,
                     label: "Speech",
                 };
-                speech_jobs::execute(&store, &*worker, &claimed, &stop)
+                speech_jobs::execute(&store, worker.as_ref(), &claimed, &stop)
             });
         match task {
             Ok(thread) => {

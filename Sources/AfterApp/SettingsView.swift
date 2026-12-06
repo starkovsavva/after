@@ -226,7 +226,7 @@ struct SettingsView: View {
                 options: [.init(title: "⌃⌥N", value: "controlOptionN"), .init(title: L("⌃⇧Пробел"), value: "controlShiftSpace")]).disabled(!store.settings.quickCaptureEnabled)
             Toggle(L("Отмечать важный момент по ⌃⌥B"), isOn: $store.settings.bookmarkShortcutEnabled)
             if store.isFeatureEnabled(.assistant) {
-                Toggle(L("Голосовое поручение по ⌃⌥M"), isOn: $store.settings.voiceShortcutEnabled)
+                Toggle(L("Открывать Джарвиса по ⌃⌥M"), isOn: $store.settings.voiceShortcutEnabled)
             }
             LabeledContent(L("Общий поиск"), value: "⌘K")
             LabeledContent(L("Добавить запись"), value: "⌘O")

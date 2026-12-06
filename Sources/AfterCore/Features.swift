@@ -7,7 +7,7 @@ public enum AppFeature: String, CaseIterable, Codable, Sendable {
         case .cards: "Карточки"
         case .tasks: "Задачи и проекты"
         case .calendar: "Календарь"
-        case .assistant: "Помощник"
+        case .assistant: "Джарвис"
         case .semanticSearch: "Смысловой поиск"
         case .knowledgeBase: "База знаний"
         }

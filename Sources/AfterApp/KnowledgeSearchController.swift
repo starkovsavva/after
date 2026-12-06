@@ -26,16 +26,17 @@ final class KnowledgeSearchController: ObservableObject {
         cancel(); sources = values; warnings = []; error = nil; semanticStatus = .disabled
     }
     #endif
-    func update(store: AppStore, query: String, scope: String, immediate: Bool) {
+    func update(store: AppStore, query: String, scope: String, immediate: Bool, completion: (() -> Void)? = nil) {
         cancel(); sources = []; warnings = []; error = nil
-        guard store.isFeatureEnabled(.semanticSearch) else { semanticStatus = .disabled; return }
+        guard store.isFeatureEnabled(.semanticSearch) else { semanticStatus = .disabled; completion?(); return }
         semanticStatus = .checking
         let hasQuery = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let features = store.visibleFeatures, folderID = store.folderSelection
-        guard features.normalizedSearchScope(scope, byMeaning: true) == scope else { return }
+        guard features.normalizedSearchScope(scope, byMeaning: true) == scope else { completion?(); return }
         let current = generation, root = store.root, preview = store.isPreview
         searching = hasQuery
         work = Task {
+            defer { completion?() }
             do {
                 if !immediate { try await Task.sleep(for: .milliseconds(350)) }
                 // A cancelled observer cannot cancel a blocking FFI request.

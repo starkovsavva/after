@@ -22,7 +22,7 @@ fn valid_id(id:&str)->bool {
     !id.is_empty() && id.len()<=128 && id.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'-' || b==b'_')
 }
 fn scope(input:&Value)->Result<Scope> {
-    let scope:Scope=serde_json::from_value(input["scope"].clone()).context("Неизвестная область поиска")?;
+    let scope=Scope::deserialize(&input["scope"]).context("Неизвестная область поиска")?;
     match scope.mode {
         ScopeMode::Library => ensure!(scope.folder_id.is_none(),"Некорректная область библиотеки"),
         ScopeMode::Folder => ensure!(scope.folder_id.as_deref().is_some_and(valid_id),"Укажите папку"),
@@ -41,15 +41,21 @@ fn scope_allowed(profiles:&crate::ai::FeatureResolver, scope:&Scope)->Result<()>
     }
     Ok(())
 }
-fn folder_of(note:&crate::notes::CapturedNote, folders:&BTreeMap<String,Option<String>>) -> Option<String> {
-    note.folder_id.clone().or_else(||note.meeting_id.as_ref().and_then(|id|folders.get(id).cloned().flatten()))
+fn meeting_folders(contexts: &[crate::notes::MeetingContext]) -> BTreeMap<&str, Option<&str>> {
+    contexts.iter().map(|context| (context.meeting_id.as_str(), context.folder_id.as_deref())).collect()
 }
-fn eligible(note:&crate::notes::CapturedNote, scope:&Scope, folders:&BTreeMap<String,Option<String>>,
-            profiles:&crate::ai::FeatureResolver, cache:&mut BTreeMap<Option<String>,bool>)->bool {
+fn eligible<'a>(
+    note: &'a crate::notes::CapturedNote,
+    scope: &Scope,
+    folders: &BTreeMap<&str, Option<&'a str>>,
+    profiles: &crate::ai::FeatureResolver,
+    cache: &mut BTreeMap<Option<&'a str>, bool>,
+) -> bool {
     if note.kind!="note" || note.trashed_at.is_some() {return false;}
-    let folder=folder_of(note,folders);
-    if scope.folder_id.as_ref().is_some_and(|selected|folder.as_ref()!=Some(selected)) {return false;}
-    *cache.entry(folder.clone()).or_insert_with(||
+    let folder = note.folder_id.as_deref()
+        .or_else(|| note.meeting_id.as_deref().and_then(|id| folders.get(id).copied().flatten()));
+    if scope.folder_id.as_deref().is_some_and(|selected|folder!=Some(selected)) {return false;}
+    *cache.entry(folder).or_insert_with(||
         profiles.features_for(&json!({"folderID":folder})).is_ok_and(|settings|settings.assistant))
 }
 fn clipped(value:&str,max:usize)->String {
@@ -81,14 +87,14 @@ fn find(root:&Path,input:&Value)->Result<Value> {
     ensure!(crate::folders::available_features(root)?.assistant,"Включите помощника в настройках");
     let features=feature_fingerprint(root)?;
     let snapshot=crate::workspace_repository::snapshot(root)?;
-    let data:crate::notes::NotesWorkspace=serde_json::from_value(snapshot.value.clone())?;
+    let data:crate::notes::NotesWorkspace=serde_json::from_value(snapshot.value)?;
     let profiles=crate::ai::FeatureResolver::new(root)?;
     scope_allowed(&profiles,&scope)?;
-    let folders=data.contexts.iter().map(|context|(context.meeting_id.clone(),context.folder_id.clone())).collect::<BTreeMap<_,_>>();
+    let folders=meeting_folders(&data.contexts);
     let mut permissions=BTreeMap::new();
     let mut matched=Vec::new();
-    for note in data.notes {
-        if !eligible(&note,&scope,&folders,&profiles,&mut permissions) {continue;}
+    for note in &data.notes {
+        if !eligible(note,&scope,&folders,&profiles,&mut permissions) {continue;}
         let title_match=matcher.matches(&note.title);
         if title_match || matcher.matches(&format!("{} {} {}",note.title,note.text,note.tags.join(" "))) {
             matched.push((title_match,note));
@@ -96,7 +102,7 @@ fn find(root:&Path,input:&Value)->Result<Value> {
     }
     matched.sort_by(|a,b|b.0.cmp(&a.0).then_with(||b.1.updated_at.total_cmp(&a.1.updated_at)).then_with(||a.1.id.cmp(&b.1.id)));
     let matching=matched.len();
-    let targets=matched.into_iter().take(limit as usize).map(|(_,note)|target(&note)).collect::<Vec<_>>();
+    let targets=matched.into_iter().take(limit as usize).map(|(_,note)|target(note)).collect::<Vec<_>>();
     #[cfg(test)]
     tests::pause_before_publication(root);
     current_snapshot(root,snapshot.revision,&features)?;
@@ -124,10 +130,10 @@ fn validate(root:&Path,input:&Value)->Result<Value> {
     if selected["kind"]!="note" {return Ok(json!({"valid":false}));}
     let features=feature_fingerprint(root)?;
     let snapshot=crate::workspace_repository::snapshot(root)?;
-    let data:crate::notes::NotesWorkspace=serde_json::from_value(snapshot.value.clone())?;
+    let data:crate::notes::NotesWorkspace=serde_json::from_value(snapshot.value)?;
     let profiles=crate::ai::FeatureResolver::new(root)?;
     if scope_allowed(&profiles,&scope).is_err() {return Ok(json!({"valid":false}));}
-    let folders=data.contexts.iter().map(|context|(context.meeting_id.clone(),context.folder_id.clone())).collect::<BTreeMap<_,_>>();
+    let folders=meeting_folders(&data.contexts);
     let mut permissions=BTreeMap::new();
     let valid=data.notes.iter().find(|note|note.id==id).is_some_and(|note|
         eligible(note,&scope,&folders,&profiles,&mut permissions) && note.revision==expected_revision &&

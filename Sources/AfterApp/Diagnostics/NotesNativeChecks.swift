@@ -168,7 +168,7 @@ enum NotesNativeChecks {
         guard let legacyDeckNote = notes.capture(text: "Заметка старой версии, прикреплённая к колоде", meetingID: imported.meeting.id, timestamp: 0) else { throw AppError.message(notes.error ?? "Legacy deck note fixture failed") }
         let availableMeetingIDs = Set(app.noteMeetings.map(\.id))
         try expect(notes.inbox(meetingIDs: availableMeetingIDs).contains(where: { $0.id == legacyDeckNote.id && $0.meetingID == imported.meeting.id }), "Legacy notes attached to a deck remain accessible in Inbox without rewriting their identity or source")
-        app.openGlobalSearch(); app.searchQuery = "прикреплённая"; app.updateSearch(immediate: true)
+        app.showingSearch = true; app.searchQuery = "прикреплённая"; app.updateSearch(immediate: true)
         try await waitUntil { !app.searching }
         guard let legacyHit = app.searchHits.first(where: { $0.noteID == legacyDeckNote.id }) else { throw AppError.message("Legacy deck note must remain searchable") }
         app.openSearchHit(legacyHit)

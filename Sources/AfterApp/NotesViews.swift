@@ -83,7 +83,8 @@ struct NotesWorkspaceView: View {
                     Text(LF("Всего: {0}", arguments: [String(visibleNotes.count)])).font(AppTypography.caption).foregroundStyle(.secondary)
                         .accessibilityIdentifier("notes.meeting.count").accessibilityValue(String(visibleNotes.count))
                     ForEach(visibleNotes) { note in
-                        NoteRow(note: note, notes: notes, meetingTitle: nil) { editing = note }
+                        NoteRow(note: note, notes: notes, meetingTitle: nil,
+                                showsOrigin: originFilters.notesFilters.origins.count != 1) { editing = note }
                             .id(note.id).padding(2)
                             .accessibilityIdentifier("notes.meeting.row." + note.id)
                             .background(notes.highlightedNoteID == note.id ? Ink.accent.opacity(0.07) : .clear, in: RoundedRectangle(cornerRadius: 9))
@@ -237,6 +238,7 @@ private struct NoteRow: View {
     @ObservedObject var notes: NotesStore
     let meetingTitle: String?
     var meetingUnavailable = false
+    var showsOrigin = true
     let edit: () -> Void
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -264,7 +266,7 @@ private struct NoteRow: View {
                     .menuStyle(.borderlessButton).frame(width: 26).accessibilityLabel(L("Действия с заметкой"))
             }
             HStack(spacing: 10) {
-                if let title = note.creationOrigin.badgeTitleKey {
+                if showsOrigin, let title = note.creationOrigin.badgeTitleKey {
                     Text(L(title)).lineLimit(1).accessibilityIdentifier("notes.row.origin." + note.id)
                 }
                 if let timestamp = note.timestamp, note.meetingID != nil, !meetingUnavailable {
@@ -331,6 +333,10 @@ struct NoteEditorView: View {
                         if app.isFeatureEnabled(.tasks) || session.draft.kind != "task" {
                             AfterCompactPicker(L("Тип"), selection: $session.draft.kind,
                                 options: (app.isFeatureEnabled(.tasks) ? ["note", "important", "question", "task"] : ["note", "important", "question"]).map { .init(title: noteKindTitle($0), value: $0) })
+                        }
+                        if let title = session.draft.creationOrigin.badgeTitleKey {
+                            Text(L(title)).font(AppTypography.caption).foregroundStyle(.secondary)
+                                .accessibilityIdentifier("notes.edit.origin")
                         }
                         Spacer()
                         if let time = session.draft.timestamp { Text(Exporter.timestamp(time)).font(AppTypography.control).monospacedDigit().foregroundStyle(Ink.accent) }
@@ -733,6 +739,13 @@ struct NotesContextsView: View {
                             options: (labels.isEmpty ? [.init(title: L("Ничего не найдено"), value: "")] : [])
                                 + labels.map { .init(title: $0, value: $0) }, showsLabel: false, searchable: true, identifier: "contexts.selection")
                         if !selected.isEmpty { Text(LF("Встреч: {0}", arguments: [String(describing: (related.count))])).font(AppTypography.caption).foregroundStyle(.secondary) }
+                        if mode == "project", !selected.isEmpty, app.isFeatureEnabled(.knowledgeBase) {
+                            Button { app.voice.presentProjectBrief(selected) } label: {
+                                Label(L("Подготовиться к созвону"), systemImage: "sparkle")
+                            }.buttonStyle(AfterSoftButtonStyle())
+                                .disabled(app.voice.isWorking || app.isTerminating)
+                                .accessibilityIdentifier("contexts.project-brief")
+                        }
                         if allLabels.count > 7 || !query.isEmpty {
                             TextField(L("Фильтр"), text: $query).afterSearchField().frame(maxWidth: 300)
                                 .accessibilityLabel(mode == "project" ? L("Найти проект") : L("Найти человека"))

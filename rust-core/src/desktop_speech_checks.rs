@@ -152,10 +152,11 @@ impl Checks {
             _ => bail!("Invalid check claim"),
         };
         let stop = Arc::new(AttemptStop::default());
-        let control = stop.clone();
-        let lease = self.lease.clone();
-        let worker = self.worker.clone();
-        let claimed = job.clone();
+        let control = Arc::clone(&stop);
+        let lease = Arc::clone(&self.lease);
+        let worker = Arc::clone(&self.worker);
+        let job = Arc::new(job);
+        let claimed = Arc::clone(&job);
         match thread::Builder::new()
             .name("after-speech-check".into())
             .spawn(move || {
@@ -165,7 +166,7 @@ impl Checks {
                         kind: speech_check::KIND,
                         label: "Speech check",
                     },
-                    &*worker,
+                    worker.as_ref(),
                     &claimed,
                     &stop,
                 )

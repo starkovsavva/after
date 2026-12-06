@@ -75,6 +75,12 @@ enum BugReportNativeChecks {
         try await wait(window) { !window.isMiniaturized && window.isVisible && window.isKeyWindow }
         try expect(session.draft == draft && session.hasUnsaved && !updates.canSafelyRelaunch && installs == 0,
                    "Open Draft must restore a minimized report, retaining its complete text and pending installation")
+        window.miniaturize(nil)
+        try await wait(window) { window.isMiniaturized }
+        controller.present(settings: unknown)
+        try await wait(window) { !window.isMiniaturized && window.isVisible && window.isKeyWindow }
+        try expect(controller.window === window && controller.session === session && session.draft == draft && installs == 0,
+                   "Reopening a minimized report from Help must return focus to the same draft")
         print("PASS: updater Open Draft reveals hidden and minimized report windows without losing typed text or bypassing unsaved protection")
         try expect(!ids(window).contains("bugReport.steps") && !session.document.text.contains("Как повторить") && !String(decoding: session.document.json, as: UTF8.self).contains("\"steps\""), "The report must contain only the two requested fields and no reproduction form")
         controller.present(settings: unknown)
@@ -208,10 +214,13 @@ enum BugReportNativeChecks {
     private static func expect(_ value: @autoclosure () throws -> Bool, _ message: String) throws { if try !value() { throw AppError.message(message) } }
     private static func roots(_ window: NSWindow) -> [NSView] { [window.contentView, window.attachedSheet?.contentView].compactMap { $0 } }
     private static func ids(_ window: NSWindow) -> Set<String> { Set(roots(window).flatMap(nodes).compactMap(\.identifier)) }
-    private static func wait(_ window: NSWindow, _ condition: () -> Bool) async throws {
+    private static func wait(_ window: NSWindow, line: UInt = #line, _ condition: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(8)
         while !condition() {
-            guard Date() < deadline else { throw AppError.message("Report native timeout: " + ids(window).sorted().joined(separator: ", ")) }
+            guard Date() < deadline else {
+                throw AppError.message("Report native timeout at line \(line) (visible: \(window.isVisible), key: \(window.isKeyWindow), minimized: \(window.isMiniaturized), active: \(NSApp.isActive), window: \(window.windowNumber), key window: \(NSApp.keyWindow?.windowNumber ?? -1)): "
+                    + ids(window).sorted().joined(separator: ", "))
+            }
             window.contentView?.layoutSubtreeIfNeeded(); window.attachedSheet?.contentView?.layoutSubtreeIfNeeded()
             try await Task.sleep(for: .milliseconds(30))
         }

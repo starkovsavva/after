@@ -359,27 +359,37 @@ struct NotesLibraryView: View {
         }.background(Ink.soft)
     }
     private func row(_ note: CapturedNote) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        let bodyLines = note.text.split(whereSeparator: \.isNewline)
+            .dropFirst(note.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 1 : 0)
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matchingLine = search.isEmpty ? nil : bodyLines.first { $0.localizedCaseInsensitiveContains(search) }
+        let showOrigin = originFilters.notesFilters.origins.count != 1
+        let folderName = notes.folder(noteFolderID(note))?.name ?? note.folder
+        let tags = note.tags.map { "#" + $0 }
+        let context = (app.folderSelection == nil && folder.isEmpty && !folderName.isEmpty ? [folderName] : []) + tags
+        let matchingContext = search.isEmpty ? nil : context.first { $0.localizedCaseInsensitiveContains(search) }
+        return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 5) {
                 if note.pinned { Image(systemName: "pin.fill").font(AppTypography.caption).foregroundStyle(Ink.accent) }
                 Text(note.displayTitle).font(AppTypography.controlStrong).lineLimit(2)
             }
+            if let snippet = matchingLine ?? bodyLines.first {
+                Text(String(snippet)).font(AppTypography.control).foregroundStyle(.secondary).lineLimit(1)
+            }
             HStack(spacing: 6) {
-                Text(Date(timeIntervalSince1970: note.updatedAt), style: .date).font(AppTypography.caption).foregroundStyle(.secondary)
-                if !note.attachments.isEmpty { Image(systemName: "paperclip").font(AppTypography.caption).foregroundStyle(.secondary) }
-                if note.meetingID != nil { Image(systemName: "waveform").font(AppTypography.caption).foregroundStyle(.secondary) }
+                Text(Date(timeIntervalSince1970: note.updatedAt), style: .date)
+                if let matchingContext {
+                    Text(matchingContext).help(context.joined(separator: " · "))
+                } else if showOrigin, let title = note.creationOrigin.badgeTitleKey {
+                    Text(L(title)).help(L(title)).accessibilityIdentifier("notes.origin.badge." + note.id)
+                } else if let detail = context.first {
+                    Text(detail).help(context.joined(separator: " · "))
+                }
+                if !note.attachments.isEmpty { Image(systemName: "paperclip").accessibilityLabel(L("Вложения")) }
+                if note.meetingID != nil { Image(systemName: "waveform").accessibilityLabel(L("Встреча")) }
             }
-            if let title = note.creationOrigin.badgeTitleKey {
-                Text(L(title)).font(AppTypography.caption).foregroundStyle(.secondary).lineLimit(1)
-                    .help(L(title)).accessibilityIdentifier("notes.origin.badge." + note.id)
-            }
-            let snippet = note.text.split(separator: "\n").dropFirst(note.title.isEmpty ? 1 : 0).joined(separator: " ")
-            if !snippet.isEmpty { Text(snippet).font(AppTypography.control).foregroundStyle(.secondary).lineLimit(2) }
-            let folderName = notes.folder(noteFolderID(note))?.name ?? note.folder
-            if !folderName.isEmpty || !note.tags.isEmpty {
-                Text(([folderName].filter { !$0.isEmpty } + note.tags.map { "#" + $0 }).joined(separator: " · ")).font(AppTypography.caption).foregroundStyle(.secondary).lineLimit(1)
-            }
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(11)
+            .font(AppTypography.caption).foregroundStyle(.secondary).lineLimit(1)
+        }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.vertical, 8)
             .contentShape(Rectangle())
     }
     private func editor(_ draft: CapturedNote) -> some View {
