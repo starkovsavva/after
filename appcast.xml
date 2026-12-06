@@ -6,43 +6,63 @@
     <description>Обновления After для macOS</description>
     <language>ru</language>
     <item>
-      <title>After 0.18.3</title>
-      <sparkle:version>40</sparkle:version>
-      <sparkle:shortVersionString>0.18.3</sparkle:shortVersionString>
+      <title>After 0.19.0</title>
+      <sparkle:version>41</sparkle:version>
+      <sparkle:shortVersionString>0.19.0</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
       <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-      <pubDate>Mon, 02 Nov 2026 11:32:40 GMT</pubDate>
-      <description sparkle:format="markdown"># After 0.18.3
+      <pubDate>Sun, 06 Dec 2026 22:12:31 GMT</pubDate>
+      <description sparkle:format="markdown"># After 0.19.0
 
 ## Русский
 
-Удобнее отбирать заметки и карточки, сохраняя порядок в библиотеке.
+Найдите нужную реплику через Джарвиса, вспомните открытые задачи перед созвоном и переходите между связанными заметками и встречами на графе базы знаний.
 
-- **Строки поиска.** Спокойный фон без яркой нативной рамки, высота не меньше 36 pt и больше места для текста. Единое оформление в библиотеке, карточках, базе знаний, подборках и вспомогательных панелях.
-- **Единые фильтры.** Добавляйте условия по происхождению, готовой теме и типу материала. Активные условия можно сочетать и удалять по отдельности; выбор сохраняется между открытиями.
-- **Карточки.** Фильтры работают вместе с поиском, выбором колоды и режимом повторения. Тема источника отбирает карточки из встреч, входящих в выбранную тему.
-- **Происхождение материалов.** Два варианта: «Создано мной» и «Создано ИИ». Импорт входит в «Создано мной». Правки и восстановление копии сохраняют происхождение.
-- **Сохранность правок.** Обновление тем сохраняет открытый редактор, фокус и отмену правок. При конфликте сохранения фильтр не скрывает несохранённый черновик.
+- **Джарвис по ⌘K.** Поиск и вопросы теперь в одной панели. Введите «Открой встречу про пилот» или «Найди заметку про бюджет». Если совпадений несколько, выберите нужный материал. Поиск по словам работает без модели. В базе знаний спросите «Что решили про пилот?», чтобы получить ответ со ссылками на источники. Для ответов включите Джарвиса в **Настройки → Возможности** и выберите модель конспекта.
+- **Бриф перед созвоном.** В разделе **Проекты и люди** выберите проект и нажмите **Подготовиться к созвону**. Тот же бриф можно открыть по ⌘K командой `Подготовь к созвону по проекту «Пилот»`. В брифе есть подтверждённые решения из последней обработанной встречи, открытые задачи и заметки проекта со ссылками на источники. Бриф работает по сохранённой библиотеке без модели и календаря.
+- **Подборки и предложения.** Слева остаётся список подборок, справа открываются заметки выбранной подборки. В разделе **Предложения** раскройте тему, чтобы посмотреть связанные материалы и причины связи. Из предложенной группы заметок можно создать подборку. Если видимая подборка с таким составом уже сохранена, предложение открывает её.
+- **Граф базы знаний.** Нажмите на узел, чтобы открыть заметку или встречу. Масштаб и команды для связей доступны на холсте. С локальной моделью команда **Предложить связи** показывает пары материалов и объяснения перед применением. Добавленные ИИ связи отмечены пунктиром. Чтобы уточнить связи, попросите Джарвиса «Перестрой связи» и опишите правку. Последнюю правку ИИ можно отменить. **Автосвязи** добавляют связи в выбранной области в фоне, пока After открыт.
+- **Карточки.** После нажатия **Пример** текущая карточка остаётся раскрытой. Когда пример готов, можно прочитать его и поставить оценку. Интерфейс различает пустую колоду, отсутствие совпадений и завершённое повторение на сегодня.
+- **Списки заметок и карточек.** Заметки показывают фрагмент с совпадением, когда оно найдено в тексте. В списке карточек видны вопрос, короткий ответ и название колоды при просмотре всех колод.
+- **Сообщение об ошибке.** Повторное открытие возвращает свёрнутое окно отчёта на передний план.
+
+Для Mac с Apple Silicon и macOS 15 или новее.
 
 ## English
 
-Find the notes and flashcards you need while keeping your library organized.
+Find an exact quote with Jarvis, check open tasks before a meeting, and move between related notes and meetings on the knowledge graph.
 
-- **Search fields.** A softer background, no bright native bezel, a minimum height of 36 pt, and more room for text. Consistent styling across the library, flashcards, knowledge base, collections, and supporting panels.
-- **Unified filters.** Add conditions for origin, an existing topic, and material type. Combine conditions or remove them individually; your selection is saved between visits.
-- **Flashcards.** Filters work with search, deck selection, and review mode. Source topics select cards from meetings included in the chosen topic.
-- **Material origin.** Choose between personal and AI-created materials; imports count as personal. Edits and copy recovery preserve their origin.
-- **Preserved edits.** Topic refreshes preserve the open editor, focus, and Undo. A save conflict keeps your unsaved draft visible when changing filters.
+- **Jarvis with ⌘K.** Search and ask questions in one panel. Try “Open the meeting about the pilot” or “Find a note about the budget.” If several items match, choose the one you want. Keyword search works without a model. From the knowledge base, ask “What did we decide about the pilot?” to get an answer with source links. For answers, enable Jarvis in **Settings → Features** and choose a summary model.
+- **Meeting briefs.** In **Projects and people**, choose a project and select **Prepare for the meeting**. You can also press ⌘K and type `Prepare me for the next meeting for project Pilot`. The brief brings together decisions backed by the latest processed meeting, open tasks, and project notes, with links to the sources. It uses your saved library and works without a model or a calendar connection.
+- **Collections and suggestions.** The collection list stays on the left while the selected notes open on the right. In **Suggestions**, expand a topic to see related materials and why they were grouped. Save a suggested note group as a collection. If a visible collection already has the same notes, the suggestion opens it.
+- **Knowledge graph.** Click a node to open a note or meeting. Zoom and link controls float over the canvas. With a local model, **Suggest links** shows proposed pairs and reasons before you apply them. AI links appear as dashed lines. Ask Jarvis to “Rebuild graph links” and describe your changes to refine a proposal. You can undo the latest AI edit. **Auto-link** adds connections in the selected scope while After is open.
+- **Flashcards.** The current card stays open after you request an **Example**. Read the example when it is ready, then rate the card. The review screen distinguishes an empty deck, no search matches, and no cards due today.
+- **Note and card lists.** Notes show a short excerpt when the search term occurs in the text. Card rows show the prompt and a short answer, plus the deck name when viewing all decks.
+- **Bug reporting.** Opening the reporter again brings its minimized window to the front.
+
+Requires a Mac with Apple Silicon and macOS 15 or later.
+
+## Скриншоты / Screenshots
+
+![Ответ Джарвиса со ссылками на материалы](https://raw.githubusercontent.com/starkovsavva/after/v0.19.0/docs/screenshots/release-0.19.0/jarvis.png)
+
+![Бриф проекта с решениями, задачами и заметками](https://raw.githubusercontent.com/starkovsavva/after/v0.19.0/docs/screenshots/release-0.19.0/brief.png)
+
+![Список подборок рядом с содержимым выбранной подборки](https://raw.githubusercontent.com/starkovsavva/after/v0.19.0/docs/screenshots/release-0.19.0/collections.png)
+
+![Предложения по связанным встречам и заметкам](https://raw.githubusercontent.com/starkovsavva/after/v0.19.0/docs/screenshots/release-0.19.0/suggestions.png)
+
+![Граф сохранённых связей между встречами и заметками](https://raw.githubusercontent.com/starkovsavva/after/v0.19.0/docs/screenshots/release-0.19.0/graph.png)
 </description>
-      <posle:sourceRevision>333286e11950b9d74f7b18b5576c2cdee21aec53</posle:sourceRevision>
-      <posle:archiveSHA256>a56903d9ef30fdd8158c15300a5bff096caf46814e4bdcc3cb3c5a7fbfe43148</posle:archiveSHA256>
-      <posle:sourceSHA256>7db1b6083bebb36a7658c8d65f6747aa6d82eb27b76139d7d2a002190306628e</posle:sourceSHA256>
-      <posle:packageSHA256>aead44b606625b50407f3824d2dc6862f8b8d10137e0f1dc6f890bdd4fc23e86</posle:packageSHA256>
-      <enclosure url="https://github.com/starkovsavva/after/releases/download/v0.18.3/After-Mac-AppleSilicon.zip" sparkle:edSignature="ZgkRNP/5uD2zzC2v1RwMSQp2OcAsxTjlf06NOTsjrxCwWlEyd8triVlxuC7B+rpX0KChLLFY4oT++An4F3lTDQ==" length="29637458" type="application/octet-stream" />
+      <posle:sourceRevision>101926b6d783d185e0767742677024d78c912afe</posle:sourceRevision>
+      <posle:archiveSHA256>5a0ff402b7e0cf5cd2b2de6baad291eb1058173209cd00a8d6ac673a071d8188</posle:archiveSHA256>
+      <posle:sourceSHA256>52c860e2ddce9b9ffceb20aa86f2854c318927af2a4473c06212cc8717fd0f3c</posle:sourceSHA256>
+      <posle:packageSHA256>fc4b808f9e3a2c45b42fcaf251491d709578833e45e16b7fd3a35d6731842259</posle:packageSHA256>
+      <enclosure url="https://github.com/starkovsavva/after/releases/download/v0.19.0/After-Mac-AppleSilicon.zip" sparkle:edSignature="QSDst0k2Z0e+VENmcCIe58pPIu64kKNs81EDXtI242UsqlChUU7yqrT3SrJ/o2P6W1t1/yqSCLZ/2GmCedf1Dw==" length="32710348" type="application/octet-stream" />
     </item>
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: bKW59sfyCRA+vEj1a/qW6Qi0W0Q3tN7PTMHwd91NzlzPYB7H99V7OeLliaFON4VFprMTyvnbsPxMZ8hisNAYAA==
-length: 4212
+edSignature: 8pjVkYOzEhwJZ+bWPtKjKVRtZt5NO/yJOOpIqnFH0yt3R8pYIgS6vBofKBIhvM3HmS94gg5ByB4OUYSbhxvfCg==
+length: 9073
 -->
