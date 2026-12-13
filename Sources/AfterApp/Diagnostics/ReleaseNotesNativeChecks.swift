@@ -99,7 +99,7 @@ enum ReleaseNotesNativeChecks {
         let current = GuidanceController(version: currentVersion)
         current.configure(root: currentRoot, preview: false)
         current.considerStartup(hasMeetings: true)
-        try expect(ReleaseNotesCatalog.latestVersion == currentVersion, "The release catalog must advertise 0.19.0 as its latest version")
+
         try expect(current.presentation == .whatsNew && current.previousVersion == "0.18.3" && current.previousVersionIsExact,
                    "The 0.19.0 upgrade must show What’s New from the exact installed 0.18.3 baseline")
         let currentUpdates = current.featureGroups.flatMap(\.updates)
@@ -130,6 +130,25 @@ enum ReleaseNotesNativeChecks {
         try expect(reopenedChangeIDs == currentChangeIDs && !currentReopen.isUnread("cards") && currentReopen.isUnread("knowledgeBase"),
                    "Manual reopening must keep the same release changes and per-feature read state")
         print("PASS: exact 0.18.3→0.19.0 upgrade shows only current changes, retains feature gating and read status, and announces once")
+
+        let nextRoot = try fixture("architecture-upgrade", [
+            "introSeen": true, "knownVersion": "0.19.0", "lastLaunchedVersion": "0.19.0"
+        ])
+        let next = GuidanceController(version: "0.20.0")
+        next.configure(root: nextRoot, preview: false)
+        next.considerStartup(hasMeetings: true)
+        let nextIDs = Set(next.featureGroups.flatMap(\.updates).flatMap(\.changes).map(\.id))
+        try expect(ReleaseNotesCatalog.latestVersion == "0.20.0" && next.presentation == .whatsNew &&
+                   next.previousVersion == "0.19.0" && next.previousVersionIsExact &&
+                   nextIDs == ["recording.track-integrity", "notes.background-save", "notes.reload-failure",
+                               "knowledge.note-search", "queue.meeting-refresh"],
+                   "Only new changes belong to the exact 0.19.0 to 0.20.0 upgrade")
+        next.complete()
+        let again = GuidanceController(version: "0.20.0")
+        again.configure(root: nextRoot, preview: false)
+        again.considerStartup(hasMeetings: true)
+        try expect(again.presentation == nil, "An accepted 0.20.0 release must not open twice")
+        print("PASS: 0.19.0 to 0.20.0 shows current changes once")
 
         let root = try fixture("upgrade", ["introSeen": true, "knownVersion": "0.17.6.4", "lastLaunchedVersion": "0.17.6.4"])
         for (name, history) in [("empty-prior-guide", ["knownVersion": "0.17.6.4"]),

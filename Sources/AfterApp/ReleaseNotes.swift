@@ -170,6 +170,17 @@ enum ReleaseNotesCatalog {
                 ("projects.meeting-brief", .added, "Перед созвоном откройте бриф проекта с последними решениями, открытыми задачами и заметками к встречам.")]),
             update("cards", "Карточки", "rectangle.on.rectangle", "ai", feature: .cards, [
                 ("cards.example-stays-open", .fixed, "После запроса примера ответ остаётся раскрытым. Переход к следующей карточке происходит после оценки.")])
+        ]),
+        Entry(version: "0.20.0", updates: [
+            update("recording", "Запись встречи", "record.circle", "record", [
+                ("recording.track-integrity", .fixed, "Если дорожку микрофона не удалось извлечь, After сохраняет исходную запись и сообщает об ошибке. Обработку можно повторить.")]),
+            update("notes", "Заметки", "note.text", "notes", [
+                ("notes.background-save", .changed, "В библиотеке заметки автоматически сохраняются в фоне. Пока идёт запись, можно продолжать печатать."),
+                ("notes.reload-failure", .fixed, "Если сохранённую версию не удалось прочитать, черновик остаётся в редакторе.")]),
+            update("knowledgeBase", "База знаний", "books.vertical", "features", feature: .knowledgeBase, [
+                ("knowledge.note-search", .changed, "При поиске заметок через Джарвиса After больше не проверяет все записи встреч. Поиск по словам работает без модели.")]),
+            update("queue", "Фоновые задачи", "list.bullet.rectangle", "ai", [
+                ("queue.meeting-refresh", .changed, "После обработки встречи After обновляет её данные, не прерывая работу с другой встречей.")])
         ])
     ]
 
