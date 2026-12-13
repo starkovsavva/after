@@ -6,6 +6,7 @@ struct MeetingSeriesLibrary: View {
     @EnvironmentObject private var app: AppStore
     @State private var editing: MeetingSeries?
     @State private var pendingDelete: MeetingSeries?
+    @State private var pendingForget: MeetingSeries?
     @State private var query = ""
     @State private var failure = ""
 
@@ -22,6 +23,14 @@ struct MeetingSeriesLibrary: View {
             Button { editing = MeetingSeries(name: "", speakerCount: 2) } label: {
                 Label(L("Новая серия"), systemImage: "plus")
             }.accessibilityIdentifier("series.create").disabled(app.isTerminating)
+                .alert(item: $pendingForget) { item in
+                    Alert(title: Text(LF("Забыть образец голоса для серии «{0}»?", arguments: [item.name])),
+                          message: Text(L("After удалит ссылку для всей серии. Записи и подписанные реплики сохранятся.")),
+                          primaryButton: .destructive(Text(L("Забыть"))) {
+                              do { try app.forgetVoice(item); failure = "" }
+                              catch { failure = L(error.localizedDescription); app.notes.reload() }
+                          }, secondaryButton: .cancel(Text(L("Отмена"))))
+                }
         }
         .sheet(item: $editing) { series in
             SeriesSheet(original: series).environmentObject(app)
@@ -64,6 +73,11 @@ struct MeetingSeriesLibrary: View {
                 let count = item.speakerCount == 0 ? L("Авто") : String(item.speakerCount)
                 Text([item.project, item.person, LF("Участников · {0}", arguments: [count])].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(AppTypography.control).foregroundStyle(.secondary).textSelection(.enabled)
+                if item.voiceReference != nil {
+                    Button { pendingForget = item } label: {
+                        Label(L("Забыть образец голоса…"), systemImage: "waveform")
+                    }.buttonStyle(.borderless).accessibilityIdentifier("series.forget." + item.id)
+                }
                 if !related.isEmpty {
                     DisclosureGroup(LF("Встреч: {0}", arguments: [String(related.count)])) {
                         ForEach(related) { meeting in

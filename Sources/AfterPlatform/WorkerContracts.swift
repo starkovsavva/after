@@ -81,6 +81,8 @@ package struct WorkerEvent: Decodable {
     package var knowledgeRebuild: KnowledgeRebuildPreview?
     package var knowledgeGraphPreviewJSON: String?
     package var voicePlan: VoicePlan?
+    package var voiceComparison: VoiceComparison?
+    package var voiceMatch: String?
     package var dictation: DictationResult?
     package var chatGPTDiagnostics: ChatGPTDiagnostics?
 
@@ -88,7 +90,7 @@ package struct WorkerEvent: Decodable {
         self.event = event; self.message = message
     }
 
-    private enum CodingKeys: String, CodingKey { case event, message, fraction, models, model, ggufModels, asrModels, notes, voicePlan, dictation, chatGPTDiagnostics, knowledgeRebuild, knowledgeGraphPreviewJSON }
+    private enum CodingKeys: String, CodingKey { case event, message, fraction, models, model, ggufModels, asrModels, notes, voicePlan, voiceComparison, voiceMatch, dictation, chatGPTDiagnostics, knowledgeRebuild, knowledgeGraphPreviewJSON }
     package init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         event = try values.decode(String.self, forKey: .event)
@@ -103,6 +105,8 @@ package struct WorkerEvent: Decodable {
         knowledgeRebuild = try values.decodeIfPresent(KnowledgeRebuildPreview.self, forKey: .knowledgeRebuild)
         knowledgeGraphPreviewJSON = try values.decodeIfPresent(String.self, forKey: .knowledgeGraphPreviewJSON)
         voicePlan = try values.decodeIfPresent(VoicePlan.self, forKey: .voicePlan)
+        voiceComparison = try values.decodeIfPresent(VoiceComparison.self, forKey: .voiceComparison)
+        voiceMatch = try values.decodeIfPresent(String.self, forKey: .voiceMatch)
         dictation = try values.decodeIfPresent(DictationResult.self, forKey: .dictation)
         chatGPTDiagnostics = try? values.decodeIfPresent(ChatGPTDiagnostics.self, forKey: .chatGPTDiagnostics)
     }

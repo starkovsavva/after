@@ -18,6 +18,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_LINE_BYTES: usize = 16 * 1024;
+const VOICE_FAILURE: &str = "Не удалось сравнить голоса. Проверьте локальные модели и повторите попытку.";
+const VOICE_CHANGED: &str = "Серия или записи изменились. Запустите сравнение голосов заново.";
+// Closed list shared with backend/voice_compare.py. Never echo Python diagnostics.
+const VOICE_MESSAGES: [&str; 3] = [
+    "Данные встречи изменились или недоступны. Повторите сравнение голосов.",
+    "Для сравнения голосов нужен исходный звук обеих встреч в формате WAV.",
+    "Локальная модель сравнения голосов недоступна. Проверьте модели в настройках.",
+];
 const TERMINATE_GRACE: Duration = Duration::from_secs(2);
 static CANCEL_SIGNAL: AtomicI32 = AtomicI32::new(0);
 // Signal dispositions belong to the process, rather than an individual thread.
@@ -83,6 +91,12 @@ pub(crate) fn run_worker_in_scope(
     settings: crate::application::speech_launch::SpeechSettings, contained: bool,
 ) -> Result<()> {
     let request = worker_request(root, backend, command, meeting, speakers, diarization, settings)?;
+    let spec = prepare_worker(root, backend, request, contained)?;
+    let output = if command == "check-local" { OutputMode::SpeechCheck } else { OutputMode::Forward };
+    run_with_completion(root, spec, output).map(drop)
+}
+
+fn prepare_worker(root: &Path, backend: &Path, request: WorkerRequest, contained: bool) -> Result<WorkerSpec> {
     if !backend.join("engine.py").is_file() {
         bail!("В приложении отсутствует модуль распознавания. Повторите установку приложения.");
     }
@@ -101,7 +115,52 @@ pub(crate) fn run_worker_in_scope(
     if !spec.executable.is_file() {
         bail!("В приложении отсутствует движок распознавания. Повторите установку приложения.");
     }
-    run_with_completion(root, spec, command == "check-local")
+    Ok(spec)
+}
+
+/// This command never reads the ambient speech settings. Only the local
+/// comparison inputs cross into Python, never the series or a person's name.
+fn comparison_request(root: &Path, backend: &Path, target: &Path, plan: &Value) -> Result<WorkerRequest> {
+    let projected = json!({"voiceComparison": {
+        "referenceID": plan["referenceID"],
+        "referenceSpeaker": plan["referenceSpeaker"],
+        "referenceSHA256": plan["referenceSHA256"],
+        "targetSHA256": plan["targetSHA256"],
+    }});
+    let settings = crate::application::speech_launch::SpeechSettings::parse(&serde_json::to_vec(&projected)?)?;
+    Ok(WorkerRequest {
+        arguments: vec![
+            backend.join("engine.py").into_os_string(), "voice-compare".into(),
+            "--root".into(), root.as_os_str().to_owned(),
+            "--meeting".into(), target.as_os_str().to_owned(),
+        ],
+        accepts_speech_key: false,
+        settings,
+    })
+}
+
+pub fn compare_voices(root: &Path, backend: &Path, meeting_id: &str) -> Result<Value> {
+    validate_paths(root, backend)?;
+    let target = crate::storage::meeting_directory(root, meeting_id)?;
+    let plan = crate::notes::voice_comparison(root, meeting_id)?;
+    let request = comparison_request(root, backend, &target, &plan)?;
+    let spec = prepare_worker(root, backend, request, false)?;
+    let speaker = run_with_completion(root, spec, OutputMode::VoiceComparison)?;
+    comparison_result(root, meeting_id, &plan, speaker.as_deref())
+}
+
+fn comparison_result(root: &Path, meeting_id: &str, plan: &Value, speaker: Option<&str>) -> Result<Value> {
+    // Both positive and inconclusive results expire if either recording,
+    // the chosen reference, or the user's series settings changed. Check
+    // eligibility and the current plan under the same workspace/meeting locks.
+    let (current, eligible) = match speaker {
+        Some(key) => crate::notes::voice_comparison_for_speaker(root, meeting_id, key)?,
+        None => (crate::notes::voice_comparison(root, meeting_id)?, false),
+    };
+    anyhow::ensure!(&current == plan, VOICE_CHANGED);
+    // The strongest match might already have a name. Do not substitute a runner-up.
+    let voice_match = if eligible { speaker } else { None };
+    Ok(json!({"voiceMatch": voice_match, "voiceComparison": plan}))
 }
 
 /// Explicit offline preflight shares runtime/model guards and process cleanup
@@ -298,15 +357,42 @@ impl Redactor {
 }
 
 fn run(root: &Path, spec: WorkerSpec) -> Result<()> {
-    run_with_completion(root, spec, false)
+    run_with_completion(root, spec, OutputMode::Forward).map(drop)
 }
-fn run_with_completion(root: &Path, spec: WorkerSpec, speech_check: bool) -> Result<()> {
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputMode {
+    Forward,
+    SpeechCheck,
+    VoiceComparison,
+}
+
+fn run_with_completion(root: &Path, spec: WorkerSpec, mode: OutputMode) -> Result<Option<String>> {
     let runtime_guard = spec.guard;
     let _single_worker = WORKER_LOCK.lock().map_err(|_| anyhow!("Предыдущая обработка прервалась. Повторите попытку."))?;
     let _signals = SignalGuard::install()?;
     let initial_parent = unsafe { libc::getppid() };
-    let redactor = Redactor::from_environment();
     let mut command = Command::new(&spec.executable);
+    let redactor = if mode == OutputMode::VoiceComparison {
+        // No app settings, proxy credentials, provider keys or model overrides.
+        command.env_clear()
+            .env("HOME", root)
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HF_HUB_OFFLINE", "1")
+            .env("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
+            .env("TRANSFORMERS_OFFLINE", "1");
+        // The debug host still verifies the disposable root and interpreter.
+        // Release executables never forward this test setting.
+        #[cfg(all(debug_assertions, target_os = "macos"))]
+        if root.starts_with("/private/tmp") &&
+            std::env::var("POSLE_UNVERIFIED_PYTHON_RUNTIME_FOR_TESTS").as_deref() == Ok("1") {
+            command.env("POSLE_UNVERIFIED_PYTHON_RUNTIME_FOR_TESTS", "1");
+        }
+        Redactor::default()
+    } else {
+        sanitize_environment(&mut command, spec.accepts_speech_key, std::env::vars_os());
+        Redactor::from_environment()
+    };
     command.args(&spec.arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -316,7 +402,6 @@ fn run_with_completion(root: &Path, spec: WorkerSpec, speech_check: bool) -> Res
         .env("HF_HUB_DISABLE_TELEMETRY", "1")
         .env("PYTHONUNBUFFERED", "1")
         .env("PYTHONDONTWRITEBYTECODE", "1");
-    sanitize_environment(&mut command, spec.accepts_speech_key, std::env::vars_os());
     if let Some(settings) = &spec.settings {
         command.env("POSLE_JOB_SETTINGS", settings.encoded());
     }
@@ -332,7 +417,13 @@ fn run_with_completion(root: &Path, spec: WorkerSpec, speech_check: bool) -> Res
     let plain_progress = spec.forwards_plain_progress;
     let (sender, receiver) = mpsc::channel();
     let reader = thread::Builder::new().name("posle-worker-progress".into()).spawn(move || {
-        let result = forward_stdout(stdout, plain_progress, &redactor, &error_for_reader, speech_check);
+        let result = match mode {
+            OutputMode::VoiceComparison => read_voice_result(stdout),
+            OutputMode::Forward | OutputMode::SpeechCheck => {
+                forward_stdout(stdout, plain_progress, &redactor, &error_for_reader, mode == OutputMode::SpeechCheck)
+                    .map(|()| None)
+            }
+        };
         if result.is_err() { failed_for_reader.store(true, Ordering::Release); }
         let _ = sender.send(result);
     }).map_err(|_| anyhow!("Не удалось прочитать прогресс обработки."))?;
@@ -345,7 +436,7 @@ fn run_with_completion(root: &Path, spec: WorkerSpec, speech_check: bool) -> Res
         // another progress event. Reparenting is observable without polling UI.
         let parent_gone = initial_parent > 1 && unsafe { libc::getppid() } != initial_parent;
         if CANCEL_SIGNAL.load(Ordering::Relaxed) != 0 || pipe_failed.load(Ordering::Acquire) || parent_gone {
-            cancelled |= CANCEL_SIGNAL.load(Ordering::Relaxed) != 0;
+            cancelled |= CANCEL_SIGNAL.load(Ordering::Relaxed) != 0 || (mode == OutputMode::VoiceComparison && parent_gone);
             if termination_started.is_none() {
                 let _ = child.request_stop();
                 termination_started = Some(Instant::now());
@@ -375,7 +466,11 @@ fn run_with_completion(root: &Path, spec: WorkerSpec, speech_check: bool) -> Res
     if cancelled || CANCEL_SIGNAL.load(Ordering::Relaxed) != 0 {
         bail!("Обработка остановлена. Исходная запись сохранена.");
     }
-    output.map_err(|_| anyhow!("Соединение с приложением прервалось. Обработка остановлена."))?;
+    let result = output.map_err(|error| if mode == OutputMode::VoiceComparison {
+        anyhow!(error)
+    } else {
+        anyhow!("Соединение с приложением прервалось. Обработка остановлена.")
+    })?;
     if !status.success() {
         if reported_error.load(Ordering::Acquire) {
             return Err(ReportedWorkerError.into());
@@ -391,7 +486,42 @@ fn run_with_completion(root: &Path, spec: WorkerSpec, speech_check: bool) -> Res
     if reported_error.load(Ordering::Acquire) {
         return Err(ReportedWorkerError.into());
     }
-    Ok(())
+    Ok(result)
+}
+
+// Unlike the progress protocol, comparison stdout is private. Parse exactly
+// one bounded object and never forward a Python message, vector or other field.
+fn read_voice_result(input: impl Read) -> io::Result<Option<String>> {
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "event", deny_unknown_fields, rename_all = "lowercase")]
+    enum Frame {
+        Done {
+            // A missing key must be rejected, whereas explicit null is a valid result.
+            #[serde(rename = "voiceMatch")]
+            voice_match: Value,
+        },
+        Error { message: String },
+    }
+
+    const LIMIT: usize = 1024;
+    let invalid = || io::Error::other(VOICE_FAILURE);
+    let mut bytes = Vec::new();
+    input.take((LIMIT + 1) as u64).read_to_end(&mut bytes).map_err(|_| invalid())?;
+    let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    if bytes.len() > LIMIT || line.contains(&b'\n') || !line.trim_ascii_start().starts_with(b"{") {
+        return Err(invalid());
+    }
+    let frame: Frame = serde_json::from_slice(line).map_err(|_| invalid())?;
+    match frame {
+        Frame::Done { voice_match: Value::Null } => Ok(None),
+        Frame::Done { voice_match: Value::String(speaker) }
+            if crate::notes::valid_voice_speaker(&speaker) => Ok(Some(speaker)),
+        Frame::Error { message } => {
+            let safe = VOICE_MESSAGES.into_iter().find(|&known| known == message).unwrap_or(VOICE_FAILURE);
+            Err(io::Error::other(safe))
+        }
+        _ => Err(invalid()),
+    }
 }
 
 fn write_event(event: &Value) -> io::Result<()> {
@@ -496,6 +626,141 @@ mod tests {
 
     fn strings(spec: &WorkerSpec) -> Vec<String> {
         spec.arguments.iter().map(|argument| argument.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn voice_comparison_requires_exactly_one_private_completion() {
+        let valid = r#"{"event":"done","voiceMatch":"speaker_3"}"#;
+        assert_eq!(read_voice_result(valid.as_bytes()).unwrap().as_deref(), Some("speaker_3"));
+        assert_eq!(read_voice_result(b"{\"event\":\"done\",\"voiceMatch\":null}\n".as_slice()).unwrap(), None);
+        for invalid in [
+            "", "{}", r#"{"event":"done"}"#, r#"["done","speaker_3"]"#,
+            r#"{"event":"done","voiceMatch":"self"}"#,
+            r#"{"event":"done","voiceMatch":"unknown"}"#,
+            r#"{"event":"done","voiceMatch":"speaker_1234567"}"#,
+            r#"{"event":"done","voiceMatch":"some name"}"#,
+            r#"{"event":"done","voiceMatch":[0.03,0.12]}"#,
+            r#"{"event":"done","voiceMatch":null,"embedding":[0.03]}"#,
+            r#"{"event":"done","voiceMatch":null,"voiceComparison":{}}"#,
+            r#"{"event":"done","voiceMatch":null,"voiceMatch":"speaker_3"}"#,
+            r#"{"event":"error","event":"done","voiceMatch":null}"#,
+            r#"{"event":"progress","voiceMatch":null}"#,
+            r#"{"event":"error","voiceMatch":null}"#,
+            &format!("{valid}\n{valid}"),
+            &format!("{valid}\n{{\"event\":\"error\",\"message\":\"late\"}}\n"),
+            &format!("{{\"event\":\"progress\"}}\n{valid}\n"),
+            &format!("{valid}{}", " ".repeat(1024)),
+        ] {
+            assert!(read_voice_result(invalid.as_bytes()).is_err(), "{invalid}");
+        }
+        assert!(read_voice_result([0xff_u8].as_slice()).is_err());
+        for known in VOICE_MESSAGES {
+            let failure = json!({"event":"error","message":known}).to_string();
+            assert_eq!(read_voice_result(failure.as_bytes()).unwrap_err().to_string(), known);
+            for injected in [
+                json!({"event":"error","message":format!("{known} private")}).to_string(),
+                json!({"event":"error","message":known,"details":"private"}).to_string(),
+                format!("{failure}\n{valid}"),
+            ] {
+                assert_eq!(read_voice_result(injected.as_bytes()).unwrap_err().to_string(), VOICE_FAILURE);
+            }
+        }
+    }
+
+    #[test]
+    fn voice_worker_gets_only_the_projection_and_must_exit_successfully() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let target = root.join("meetings/target");
+        let plan = json!({
+            "name":"Synthetic name", "seriesID":"private-series", "seriesRevision":4,
+            "folderID":"private-folder", "targetID":"target", "referenceID":"source",
+            "referenceSpeaker":"speaker_1", "referenceSHA256":"a".repeat(64), "targetSHA256":"b".repeat(64)
+        });
+        std::fs::write(root.join("settings.json"), br#"{"speechMode":"cloud","speechApiKey":"fixture"}"#).unwrap();
+        let spec = || {
+            let request = comparison_request(root, root, &target, &plan).unwrap();
+            assert!(!request.accepts_speech_key);
+            // Replace the interpreter only. The real supervisor still sets
+            // arguments, environment, stdout limits and exit status handling.
+            request.with_launch(SpeechLaunch {
+                executable: "/bin/sh".into(), arguments: vec![], guard: None,
+            })
+        };
+        let fixture = root.join("engine.py");
+        std::fs::write(&fixture, r#"
+            set -eu
+            test "$#" -eq 5 && test "$1" = voice-compare && test "$2" = --root || exit 7
+            test "$4" = --meeting && test "$5" = "$3/meetings/target" || exit 7
+            test "$HF_HUB_OFFLINE" = 1 && test "$TRANSFORMERS_OFFLINE" = 1 || exit 7
+            test -z "${POSLE_API_KEY-}${POSLE_SPEECH_API_KEY-}"
+            printf '%s' "$POSLE_JOB_SETTINGS" > "$3/snapshot.json"
+            printf '%s\n' '{"event":"done","voiceMatch":"speaker_2"}'
+        "#).unwrap();
+        assert_eq!(run_with_completion(root, spec(), OutputMode::VoiceComparison).unwrap().as_deref(), Some("speaker_2"));
+        let actual: Value = serde_json::from_slice(&std::fs::read(root.join("snapshot.json")).unwrap()).unwrap();
+        assert_eq!(actual, json!({"voiceComparison":{
+            "referenceID":"source","referenceSpeaker":"speaker_1",
+            "referenceSHA256":"a".repeat(64),"targetSHA256":"b".repeat(64)
+        }}));
+        std::fs::write(&fixture, r#"echo '{"event":"done","voiceMatch":null}'; exit 3"#).unwrap();
+        assert!(run_with_completion(root, spec(), OutputMode::VoiceComparison).is_err());
+        std::fs::write(&fixture, r#"echo '{"event":"error","message":"private fixture"}'"#).unwrap();
+        let error = run_with_completion(root, spec(), OutputMode::VoiceComparison).unwrap_err();
+        assert_eq!(error.to_string(), VOICE_FAILURE);
+    }
+
+    #[test]
+    fn voice_result_checks_the_live_series_and_never_renames_a_speaker() {
+        use crate::storage::atomic_json;
+        use sha2::{Digest, Sha256};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let series = "57eec006-8dcb-4177-847f-414acc89386c";
+        let send = |mut command: Value| {
+            command["root"] = json!(root);
+            crate::request(&command).unwrap()
+        };
+        send(json!({"command":"series-save","series":{
+            "id":series,"revision":0,"name":"Lessons","speakerCount":2,"project":"","person":""
+        }}));
+        for (id, label) in [("source", "Tutor"), ("target", "Other")] {
+            let directory = root.join("meetings").join(id);
+            atomic_json(&directory.join("meta.json"), &json!({
+                "id":id,"title":"Lesson","createdAt":1,"status":"ready","source":"source.mp3",
+                "speakerNames":{"speaker_1":label}
+            })).unwrap();
+            atomic_json(&directory.join("transcript.json"), &json!({"segments":[
+                {"id":1,"start":0,"end":3,"speaker":"speaker_1","text":"Hi"},
+                {"id":2,"start":3,"end":6,"speaker":"speaker_2","text":"Next"},
+                {"id":3,"start":6,"end":9,"speaker":"speaker_3","text":"Overlap","overlap":true}
+            ]})).unwrap();
+            send(json!({"command":"speaker-plan-save","meetingID":id,"revision":0,"seriesID":series,"seriesRevision":1}));
+        }
+        let source = std::fs::read(root.join("meetings/source/transcript.json")).unwrap();
+        send(json!({"command":"voice-reference-save","meetingID":"source","seriesID":series,"seriesRevision":1,"contextRevision":1,
+                    "speaker":"speaker_1","name":"Tutor","transcriptSHA256":format!("{:x}",Sha256::digest(&source))}));
+        let target = root.join("meetings/target");
+        let before = std::fs::read(target.join("meta.json")).unwrap();
+        let plan = crate::notes::voice_comparison(root, "target").unwrap();
+        let check = |speaker| comparison_result(root, "target", &plan, speaker);
+        assert_eq!(check(Some("speaker_2")).unwrap(), json!({"voiceMatch":"speaker_2","voiceComparison":plan}));
+        for speaker in [None, Some("speaker_1")] {
+            assert_eq!(check(speaker).unwrap(), json!({"voiceMatch":null,"voiceComparison":plan}));
+        }
+        for invalid in ["self", "unknown", "speaker_3", "speaker_99"] {
+            assert!(check(Some(invalid)).is_err());
+        }
+        let mut stale = plan.clone();
+        stale["seriesRevision"] = json!(1);
+        assert!(comparison_result(root, "target", &stale, Some("speaker_2")).is_err());
+        assert_eq!(std::fs::read(target.join("meta.json")).unwrap(), before);
+        // Even equivalent transcript JSON with different bytes invalidates an in-flight result.
+        let mut changed = std::fs::read(target.join("transcript.json")).unwrap();
+        changed.push(b' ');
+        std::fs::write(target.join("transcript.json"), changed).unwrap();
+        assert!(check(Some("speaker_2")).is_err());
+        assert!(check(None).is_err());
     }
 
     #[test]

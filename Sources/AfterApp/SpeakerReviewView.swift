@@ -9,6 +9,14 @@ struct SpeakerReviewView: View {
     let meetingID: String
     @State private var samples: [SpeakerSample] = []
     @State private var history: URL?
+    @State private var editingPlan = false
+
+    private struct VoiceScope: Hashable {
+        let series: MeetingSeries
+        let context: MeetingContext
+        let revision: UInt64
+        let labels: [String: String]
+    }
 
     private var detected: Int { samples.lazy.filter { $0.id != "unknown" }.count }
     private var planFirst: Bool { samples.count > 3 }
@@ -39,6 +47,11 @@ struct SpeakerReviewView: View {
                             .accessibilityIdentifier("speakers.warning")
                     }
                     if planFirst { plan; Divider() }
+                    if !editingPlan && !samples.isEmpty, let series = store.speakerPlan(for: meetingID).series {
+                        SeriesVoiceView(series: series, meetingID: meetingID, revision: store.transcriptRevision)
+                            .id(VoiceScope(series: series, context: store.notes.context(for: meetingID),
+                                           revision: store.transcriptRevision, labels: store.selected?.speakerNames ?? [:]))
+                    }
                     if !samples.isEmpty { speakerList }
                     if !planFirst {
                         if !samples.isEmpty { Divider() }
@@ -65,7 +78,8 @@ struct SpeakerReviewView: View {
 
     private var plan: some View {
         VStack(alignment: .leading, spacing: 10) {
-            MeetingPlanEditor(meetingID: meetingID, onRecalculate: store.runtimeReady ? { dismiss() } : nil)
+            MeetingPlanEditor(meetingID: meetingID, onRecalculate: store.runtimeReady ? { dismiss() } : nil,
+                              onDirtyChange: { editingPlan = $0 })
             if !store.runtimeReady {
                 HStack {
                     Text(L("Для пересчёта нужно подготовить распознавание речи."))

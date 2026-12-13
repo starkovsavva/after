@@ -129,6 +129,26 @@ public struct NoteTemplate: Codable, Identifiable, Hashable {
         self.id = id; self.name = name; self.body = body; self.focus = focus; self.revision = revision
     }
 }
+public struct VoiceReference: Codable, Hashable, Sendable {
+    public let meetingID: String
+    public let speaker: String
+    public let folderID: String?
+    public let transcriptSHA256: String
+    public let nameSHA256: String
+}
+
+public struct VoiceComparison: Codable, Equatable, Sendable {
+    public let seriesID: String
+    public let seriesRevision: Int
+    public let folderID: String?
+    public let referenceID: String
+    public let referenceSpeaker: String
+    public let referenceSHA256: String
+    public let targetID: String
+    public let targetSHA256: String
+    public let name: String
+}
+
 public struct MeetingSeries: Codable, Identifiable, Hashable, Sendable {
     public var id: String
     public var name: String
@@ -137,6 +157,7 @@ public struct MeetingSeries: Codable, Identifiable, Hashable, Sendable {
     public var speakerCount: Int
     /// Opaque folder-scoped fingerprint, never an EventKit identifier or title.
     public var calendarKey: String?
+    public var voiceReference: VoiceReference?
     public var revision: Int
 
     public init(id: String = UUID().uuidString.lowercased(), name: String, project: String = "",

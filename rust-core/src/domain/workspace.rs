@@ -103,6 +103,21 @@ pub struct NoteTemplate {
     #[serde(default)]
     pub revision: u64,
 }
+/// The label and audio stay in the originating meeting. Revalidate both
+/// the transcript and the exact speaker name before using this pointer.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceReference {
+    #[serde(rename = "meetingID")]
+    pub meeting_id: String,
+    pub speaker: String,
+    #[serde(rename = "folderID", default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
+    #[serde(rename = "transcriptSHA256")]
+    pub transcript_sha256: String,
+    #[serde(rename = "nameSHA256")]
+    pub name_sha256: String,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeetingSeries {
@@ -113,6 +128,8 @@ pub struct MeetingSeries {
     /// SHA-256 of the scoped recurring event. No raw calendar identifiers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calendar_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_reference: Option<VoiceReference>,
     /// Zero means automatic detection. A positive count includes the user.
     pub speaker_count: u8,
     pub revision: u64,

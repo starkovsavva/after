@@ -41,6 +41,9 @@ final class AppStore: ObservableObject {
     @Published var startingRecording = false
     @Published var isTerminating = false
     var isPreview: Bool { preview }
+    #if DEBUG
+    var previewVoiceCompare: ((VoiceComparison) async throws -> String?)?
+    #endif
     var quickCaptureAction: (() -> Void)?
     var bookmarkAction: (() -> Void)?
     var captureMeetingID: String? { isRecording ? recordingID : nil }

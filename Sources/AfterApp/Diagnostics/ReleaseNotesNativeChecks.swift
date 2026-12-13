@@ -142,7 +142,7 @@ enum ReleaseNotesNativeChecks {
         try expect(nextChanges.count == nextIDs.count, "Each 0.20.0 change must appear only once")
         try expect(ReleaseNotesCatalog.latestVersion == "0.20.0" && next.presentation == .whatsNew &&
                    next.previousVersion == "0.19.0" && next.previousVersionIsExact &&
-                   nextIDs == ["recording.series", "recording.series-suggestion", "recording.speaker-review", "recording.track-integrity", "notes.background-save", "notes.reload-failure",
+                   nextIDs == ["recording.series", "recording.series-suggestion", "recording.voice-reference", "recording.speaker-review", "recording.track-integrity", "notes.background-save", "notes.reload-failure",
                                "knowledge.note-search", "queue.meeting-refresh", "notes.row-storage",
                                "knowledge.meeting-index", "assistant.local-hybrid"],
                    "Only new changes belong to the exact 0.19.0 to 0.20.0 upgrade")

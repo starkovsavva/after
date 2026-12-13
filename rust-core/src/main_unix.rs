@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, ValueEnum)]
-enum Command { ExportWorkspaceV1, CheckSpeech, Prepare, Transcribe, Diarize, Finalize, InstallLocal, InstallRuntime, Summarize, Example, Review, Check, CheckCloud, Pull, DiscoverModels, DiscoverLocal, DiscoverGguf, ImportGguf, Search, List, Import, Update, NotesList, NoteSave, NoteDelete, ContextSave, TemplateSave, TemplateDelete, NoteAttach, AttachmentRemove, AttachmentText, AttachmentPath, NotesSearch, NotesTasks, NotesBrief, ExpandNotes, CardsImport, CardsImportPreview, VoicePlan, KnowledgeRebuild, KbGraphAiGenerate }
+enum Command { ExportWorkspaceV1, CheckSpeech, Prepare, Transcribe, Diarize, VoiceCompare, Finalize, InstallLocal, InstallRuntime, Summarize, Example, Review, Check, CheckCloud, Pull, DiscoverModels, DiscoverLocal, DiscoverGguf, ImportGguf, Search, List, Import, Update, NotesList, NoteSave, NoteDelete, ContextSave, TemplateSave, TemplateDelete, NoteAttach, AttachmentRemove, AttachmentText, AttachmentPath, NotesSearch, NotesTasks, NotesBrief, ExpandNotes, CardsImport, CardsImportPreview, VoicePlan, KnowledgeRebuild, KbGraphAiGenerate }
 
 #[cfg(target_os = "linux")]
 #[derive(Parser)]
@@ -102,6 +102,10 @@ fn run(args: Args) -> Result<Value> {
             let command = match args.command { Command::Prepare=>"prepare", Command::Transcribe=>"transcribe", Command::Diarize=>"diarize", _=>"install-local" };
             worker::run_worker(&args.root, &backend, command, directory.as_deref(), args.speakers, !args.no_diarization)?;
             Ok(json!({}))
+        }
+        Command::VoiceCompare => {
+            let id = required()?.file_name().and_then(|name| name.to_str()).context("Некорректный ID встречи")?;
+            worker::compare_voices(&args.root, &backend, id)
         }
         Command::CheckSpeech => worker::check_local(&args.root, &backend),
         Command::InstallRuntime => { worker::install_runtime(&args.root, &backend)?; Ok(json!({})) }
@@ -367,6 +371,22 @@ fn main() {
 #[cfg(test)]
 mod voice_input_tests {
     use super::*;
+    #[test]
+    fn voice_compare_requires_a_target_in_the_selected_library() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let mut args = Args::try_parse_from([
+            "posle-engine", "voice-compare", "--root", root.to_str().unwrap(),
+            "--backend", root.join("backend").to_str().unwrap(),
+            "--meeting", root.join("meetings/target").to_str().unwrap(),
+        ]).unwrap();
+        assert!(matches!(args.command, Command::VoiceCompare));
+        args.meeting = Some(root.join("other/target"));
+        assert!(run(args).unwrap_err().to_string().contains("в библиотеке"));
+        let missing = Args::try_parse_from(["posle-engine", "voice-compare", "--root", root.to_str().unwrap()]).unwrap();
+        assert_eq!(run(missing).unwrap_err().to_string(), "Выберите встречу");
+    }
+
     #[test]
     fn calendar_context_larger_than_old_stdin_limit_is_not_truncated() {
         let value = json!({"text":"Что у меня в календаре?", "calendar":{"events":[{"title":"Обсуждение".repeat(4000)}]}});

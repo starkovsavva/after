@@ -3,7 +3,7 @@
 use super::{bumped, directory, ensure_meeting, load, lock, persist, valid_id};
 use crate::domain::workspace::{MeetingContext, MeetingSeries, NotesWorkspace};
 use crate::domain::workspace_validation::{
-    COUNT_ERROR, INVALID_CALENDAR_LINK, INVALID_PLAN, SERIES_CONFLICT,
+    COUNT_ERROR, INVALID_CALENDAR_LINK, INVALID_PLAN, INVALID_VOICE, SERIES_CONFLICT,
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -82,6 +82,13 @@ fn save_series(
     series.person = series.person.trim().into();
     if let Some(old) = data.meeting_series.iter_mut().find(|s| s.id == series.id) {
         ensure!(old.revision == series.revision, SERIES_CONFLICT);
+        // A generic series edit can echo the pointer or omit it. Enrollment
+        // and removal require their own commands and fresh authorization.
+        ensure!(
+            series.voice_reference.is_none() || series.voice_reference == old.voice_reference,
+            INVALID_VOICE
+        );
+        series.voice_reference.clone_from(&old.voice_reference);
         // Editors predating calendar links omit the key on every save.
         if !clear_calendar_key && series.calendar_key.is_none() {
             series.calendar_key.clone_from(&old.calendar_key);
@@ -90,6 +97,7 @@ fn save_series(
         *old = series.clone();
     } else {
         ensure!(series.revision == 0, SERIES_CONFLICT);
+        ensure!(series.voice_reference.is_none(), INVALID_VOICE);
         series.revision = 1;
         data.meeting_series.push(series.clone());
     }

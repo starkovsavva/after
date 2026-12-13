@@ -4,6 +4,7 @@ use anyhow::{ensure, Context, Result};
 use unicode_normalization::UnicodeNormalization;
 pub(crate) const INVALID_PLAN: &str = "Проверьте параметры серии и встречи.";
 pub(crate) const INVALID_CALENDAR_LINK: &str = "Проверьте привязку серии к календарю.";
+pub(crate) const INVALID_VOICE: &str = "Проверьте параметры голосового образца.";
 pub(crate) const SERIES_CONFLICT: &str = "Серия изменилась или удалена. Обновите список.";
 pub(crate) const COUNT_ERROR: &str =
     "Выберите автоматическое определение или укажите от 1 до 100 участников.";
@@ -156,6 +157,14 @@ pub(crate) fn validate_note(note: &CapturedNote) -> Result<()> {
     }
     Ok(())
 }
+pub fn valid_voice_speaker(speaker: &str) -> bool {
+    speaker.strip_prefix("speaker_").is_some_and(|suffix| {
+        (1..=6).contains(&suffix.len()) && suffix.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+pub(crate) fn lowercase_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 fn validate_speaker_plans(data: &NotesWorkspace) -> Result<()> {
     ensure!(data.meeting_series.len() <= MAX_NOTES, INVALID_PLAN);
     let mut ids = std::collections::HashSet::new();
@@ -171,13 +180,22 @@ fn validate_speaker_plans(data: &NotesWorkspace) -> Result<()> {
         );
         ensure!(series.speaker_count <= 100, COUNT_ERROR);
         if let Some(key) = &series.calendar_key {
-            ensure!(
-                key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-                INVALID_CALENDAR_LINK
-            );
+            ensure!(lowercase_sha256(key), INVALID_CALENDAR_LINK);
             ensure!(
                 calendar_keys.insert(key),
                 "Это событие календаря уже связано с другой серией."
+            );
+        }
+        // A stale reference must remain removable even if the meeting or
+        // folder is gone. Live eligibility is checked at the point of use.
+        if let Some(reference) = &series.voice_reference {
+            ensure!(
+                valid_id(&reference.meeting_id)
+                    && valid_voice_speaker(&reference.speaker)
+                    && reference.folder_id.as_deref().is_none_or(valid_id)
+                    && lowercase_sha256(&reference.transcript_sha256)
+                    && lowercase_sha256(&reference.name_sha256),
+                INVALID_VOICE
             );
         }
         ensure!(

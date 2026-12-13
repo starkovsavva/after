@@ -115,7 +115,105 @@ enum ContextsNativeChecks {
         try await verifyTemplateRetry(app: app, meeting: lesson, window: window, root: root, appearance: appearance)
         try await verifyInheritedDefault(app: app, template: app.notes.templates.first(where: { $0.name == "План занятия" })!, root: root)
         try await verifySeries(app: app, meeting: lesson, window: window, root: root)
-        print("9 native context checks passed")
+        try await verifyVoiceReference(window: window, root: root)
+        print("10 native context checks passed")
+    }
+
+    private static func verifyVoiceReference(window: NSWindow, root: URL) async throws {
+        let app = AppStore(preview: true)
+        app.runtimeReady = true
+        let useModel = ProcessInfo.processInfo.arguments.contains("--with-voice-fixtures")
+        let sample = "Could you tell me a little more about the interview?"
+        func lesson(_ id: String, named: Bool) throws {
+            let directory = app.meetingDirectory(id)
+            if useModel {
+                try FileManager.default.copyItem(at: root.appendingPathComponent("voice-fixtures/" + id), to: directory)
+                return
+            }
+            var meeting = Meeting(title: "English", source: "lesson.wav", status: "transcribed")
+            meeting.id = id
+            if named { meeting.speakerNames["speaker_1"] = "Анна" }
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            try app.write(meeting, directory.appendingPathComponent("meta.json"))
+            var rows = [Segment(id: 1, start: 0, end: 9, speaker: "speaker_1", text: "I spoke with the manager yesterday.")]
+            if !named { rows.append(Segment(id: 2, start: 10, end: 18, speaker: "speaker_2", text: sample)) }
+            try app.write(Transcript(duration: 19, segments: rows, warnings: [], model: "fixture"),
+                          directory.appendingPathComponent("transcript.json"))
+        }
+        let source = "voice-source", target = "voice-target"
+        try lesson(source, named: true)
+        try lesson(target, named: false)
+        app.reloadLibrary()
+        let draft = MeetingSeries(name: "Практика с Анной", project: "English", person: "Анна", speakerCount: 2)
+        try app.saveMeetingSeries(draft)
+        guard let series = app.meetingSeries.first(where: { $0.id == draft.id }) else { throw AppError.message("No voice series") }
+        for id in [source, target] { try app.assignSeries(series, to: id) }
+        app.selection = source
+        app.loadSelection()
+        let surface = NSHostingView(rootView: TranscriptView().environmentObject(app).appControlDefaults())
+        surface.sizingOptions = []
+        surface.frame = window.contentView!.frame
+        window.contentView = surface
+        try await wait(window) { ids(window).contains("transcript.speakers") }
+        try press(window, "transcript.speakers")
+        try await wait(window) { ids(window).contains("voice.enroll") }
+        guard let sourceSheet = window.attachedSheet else { throw AppError.message("No source sheet") }
+        try press(window, "voice.enroll")
+        try await chooseAlertButton("Отмена", in: sourceSheet)
+        try await wait(window) { sourceSheet.attachedSheet == nil }
+        try expect(try app.currentSpeakerPlan(for: source).series?.voiceReference == nil, "Cancelled enrollment stored a reference")
+        try press(window, "voice.enroll")
+        try await chooseAlertButton("Запомнить", in: sourceSheet)
+        try await wait(window) { ids(window).contains("voice.forget") }
+        try expect(try app.currentSpeakerPlan(for: source).series?.voiceReference?.meetingID == source,
+                   "Missing committed speaker reference")
+        try press(window, "speakers.close")
+        try await wait(window) { window.attachedSheet == nil }
+        app.selection = target
+        app.loadSelection()
+        try await wait(window) { window.isKeyWindow && ids(window).contains("transcript.rename.2") }
+        try press(window, "transcript.speakers")
+        try await wait(window) { ids(window).contains("voice.compare") }
+        if !useModel {
+            app.previewVoiceCompare = { _ in
+                try? await Task.sleep(for: .seconds(3))
+                return "speaker_2"
+            }
+            try press(window, "voice.compare")
+            try await wait(window) { ids(window).contains("voice.cancel") }
+            try press(window, "voice.cancel")
+            try await wait(window) { ids(window).contains("voice.compare") }
+            try expect(!ids(window).contains("voice.accept"), "A cancelled comparison returned a late proposal")
+            app.previewVoiceCompare = { _ in nil }
+            try press(window, "voice.compare")
+            try await wait(window) { ids(window).contains("voice.message") }
+            try expect(!ids(window).contains("voice.accept"), "An ambiguous comparison offered a name")
+            app.previewVoiceCompare = { _ in "speaker_2" }
+        }
+        let original = app.transcript?.segments
+        try press(window, "voice.compare")
+        try await wait(window) { ids(window).contains("voice.accept") }
+        if let sheet = window.attachedSheet?.contentView { try snapshot(sheet, root.appendingPathComponent("voice-proposal.png")) }
+        try press(window, "voice.skip")
+        try await wait(window) { ids(window).contains("voice.compare") }
+        try expect(app.selected?.speakerNames.isEmpty == true, "Skipping a suggestion changed labels")
+        try press(window, "voice.compare")
+        try await wait(window) { ids(window).contains("voice.accept") }
+        try press(window, "voice.accept")
+        try await wait(window) { app.selected?.speakerNames == ["speaker_2": "Анна"] && ids(window).contains("voice.named") }
+        try expect(app.transcript?.segments == original && !app.jobs.contains(objectID: target), "Confirmation edited speech or queued a job")
+        guard let targetSheet = window.attachedSheet else { throw AppError.message("No target sheet") }
+        try press(window, "voice.forget")
+        try await wait(window) { targetSheet.attachedSheet != nil }
+        try await chooseAlertButton("Забыть", in: targetSheet)
+        try await wait(window) { ids(window).contains("voice.enroll") }
+        let reopened = AppStore(preview: true)
+        try expect(try reopened.currentSpeakerPlan(for: target).series?.voiceReference == nil &&
+                   reopened.meetings.first { $0.id == target }?.speakerNames == ["speaker_2": "Анна"],
+                   "Forgetting a reference lost existing names or failed to persist")
+        try press(window, "speakers.close")
+        try await wait(window) { window.attachedSheet == nil }
+        print("PASS: native voice reference, cancel, skip, explicit acceptance and removal; real acoustic model: \(useModel)")
     }
     private static func verifySeries(app: AppStore, meeting: Meeting, window: NSWindow, root: URL) async throws {
         let id = meeting.id
@@ -210,13 +308,19 @@ enum ContextsNativeChecks {
     }
     private static func chooseAlertButton(_ title: String, in panel: NSWindow) async throws {
         func button() -> NSButton? {
-            guard let alert = panel.attachedSheet?.contentView else { return nil }
+            guard let sheet = panel.attachedSheet, let alert = sheet.contentView else { return nil }
+            // A nested sheet can lose focus to the parent while AppKit finishes
+            // closing a preceding popover. Activate this specific fixture only.
+            if !sheet.isKeyWindow {
+                NSApp.activate(ignoringOtherApps: true)
+                sheet.makeKeyAndOrderFront(nil)
+            }
             return nodes(alert).compactMap {
                 ($0.object as? NSButtonCell)?.controlView as? NSButton ?? $0.object as? NSButton
-            }.first { $0.title == title && $0.isEnabled && $0.window?.isKeyWindow == true }
+            }.first { $0.title == title && $0.isEnabled && $0.window === sheet && sheet.isKeyWindow }
         }
         try await wait(panel) { button() != nil }
-        guard let action = button() else { throw AppError.message("Speaker alert button missing") }
+        guard let action = button() else { throw AppError.message("Speaker alert button missing: " + title) }
         action.performClick(nil)
     }
     private static func verifyTemplateRetry(app: AppStore, meeting: Meeting, window: NSWindow, root: URL, appearance: Appearance) async throws {
@@ -227,8 +331,9 @@ enum ContextsNativeChecks {
         let previous = notes.context(for: meeting.id), noteCount = notes.notes(for: meeting.id).count
         try await wait(window) { ids(window).contains("contexts.edit." + meeting.id) }
         try press(window, "contexts.edit." + meeting.id)
-        try await wait(window) { ids(window).contains("notes.context.save") && window.attachedSheet != nil }
+        try await wait(window) { ids(window).contains("notes.context.save") && window.attachedSheet?.isKeyWindow == true }
         try edit(window, placeholder: "Проект", value: "План английского")
+        try await wait(window) { fieldValue(window, placeholder: "Проект") == "План английского" }
         try await selectTemplate(window, title: template.name)
         try await wait(window) { ids(window).contains("notes.context.insertTemplate") }
         try press(window, "notes.context.insertTemplate")

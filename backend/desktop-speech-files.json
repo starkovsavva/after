@@ -6,5 +6,6 @@
   "media_runtime.py",
   "models.py",
   "short_speech.py",
-  "speech_check.py"
+  "speech_check.py",
+  "voice_compare.py"
 ]

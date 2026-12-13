@@ -1131,7 +1131,7 @@ def check_local(root: Path):
     emit("done", **result)
 
 
-WORKER_COMMANDS = ("check-local", "prepare", "install-local", "finalize", "transcribe", "diarize", "discover-models")
+WORKER_COMMANDS = ("check-local", "prepare", "install-local", "finalize", "transcribe", "diarize", "voice-compare", "discover-models")
 
 
 def parse_arguments(argv=None):
@@ -1144,7 +1144,7 @@ def parse_arguments(argv=None):
     args = parser.parse_args(argv)
     if not args.root.is_absolute():
         parser.error("--root must be an absolute path")
-    if args.command in ("finalize", "transcribe", "diarize") and args.meeting is None:
+    if args.command in ("finalize", "transcribe", "diarize", "voice-compare") and args.meeting is None:
         parser.error("this command requires --meeting")
     if args.meeting is not None and not args.meeting.is_absolute():
         parser.error("--meeting must be an absolute path")
@@ -1158,7 +1158,7 @@ def main():
     os.umask(0o077)
     os.environ.setdefault("HF_HOME", str(args.root / "cache" / "huggingface"))
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
-    if args.command == "check-local":
+    if args.command in ("check-local", "voice-compare"):
         os.environ["HF_HUB_OFFLINE"] = "1"
     if args.command in ("check-local", "prepare", "transcribe", "finalize", "diarize"):
         from media_runtime import configure
@@ -1176,6 +1176,9 @@ def main():
         transcribe(args.meeting, args.root, args.speakers, not args.no_diarization)
     elif args.command == "diarize":
         rediarize(args.meeting, args.root, args.speakers)
+    elif args.command == "voice-compare":
+        from voice_compare import compare
+        emit("done", voiceMatch=compare(args.root, args.meeting))
     elif args.command == "discover-models":
         found, notes = local_models.discover_asr(args.root)
         emit("done", asrModels=[local_models.public_model(model) for model in found], notes=notes)

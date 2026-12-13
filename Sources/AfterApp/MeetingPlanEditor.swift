@@ -38,6 +38,7 @@ struct MeetingPlanEditor: View {
     @EnvironmentObject private var app: AppStore
     let meetingID: String
     var onRecalculate: (() -> Void)? = nil
+    var onDirtyChange: ((Bool) -> Void)? = nil
     @State private var baseline: MeetingSpeakerPlan?
     @State private var selected: MeetingSeries?
     @State private var count: Int?
@@ -132,8 +133,12 @@ struct MeetingPlanEditor: View {
         }
         .font(AppTypography.control)
         .onAppear { if baseline == nil { accept(app.speakerPlan(for: meetingID)) } }
+        .onChange(of: app.speakerPlan(for: meetingID)) { _, latest in
+            if !dirty && confirmation == nil { accept(latest) }
+        }
         .onChange(of: count) { _, _ in updateSeries = false }
         .onChange(of: dirty) { _, value in
+            onDirtyChange?(value)
             UnsavedEditorRegistry.set(id: editorID, title: L("Серия и участники"), dirty: value)
             if value { saved = false }
         }

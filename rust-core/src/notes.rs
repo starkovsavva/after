@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 mod series;
+mod voice_reference;
+pub use crate::domain::workspace_validation::valid_voice_speaker;
+pub use voice_reference::{voice_comparison, voice_comparison_for_speaker};
 
 const MAX_ATTACHMENT: u64 = 25 * 1_048_576;
 const CONFLICT: &str = "Заметка уже изменена в другом окне. Обновите данные; ваш текст остаётся в редакторе.";
@@ -285,6 +288,7 @@ pub fn dispatch(root:&Path,value:&Value) -> Result<Value> {
     match value["command"].as_str().unwrap_or("") {
         "notes-list"=>{let data=list(root)?;Ok(json!({"notes":data.notes,"templates":data.templates,"contexts":data.contexts,"folders":data.folders,"meetingSeries":data.meeting_series}))},
         "speaker-plan-resolve" | "speaker-plan-save" | "series-save" | "series-delete" => series::dispatch(root,value),
+        "voice-reference-prepare" | "voice-reference-save" | "voice-reference-clear" | "voice-comparison-resolve" | "voice-comparison-accept" => voice_reference::dispatch(root,value),
         "note-save"=>Ok(serde_json::to_value(save_note(root,serde_json::from_value(value["note"].clone())?)?)?),
         "note-save-copy"=>Ok(serde_json::to_value(save_note_copy(root,serde_json::from_value(value["note"].clone())?,string("sourceNoteID")?)?)?),
         "note-delete"=>delete_note(root,string("id")?,revision()?),
@@ -312,7 +316,10 @@ pub fn load_note_snapshot(root:&Path,id:&str) -> Result<CapturedNote> {
 }
 fn transcript_snapshot(root:&Path,meeting_id:&str) -> Result<(Value,String)> {
     ensure_meeting(root,Some(meeting_id))?;
-    let path=crate::storage::meeting_directory(root,meeting_id)?.join("transcript.json");
+    read_transcript(&crate::storage::meeting_directory(root,meeting_id)?)
+}
+fn read_transcript(directory:&Path) -> Result<(Value,String)> {
+    let path=directory.join("transcript.json");
     let mut bytes=Vec::new(); regular(&path,64*1_048_576)?.take(64*1_048_576+1).read_to_end(&mut bytes)?;
     ensure!(bytes.len()<=64*1_048_576,"Транскрипт слишком большой");
     let fingerprint=format!("{:x}",Sha256::digest(&bytes));
