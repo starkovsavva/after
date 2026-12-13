@@ -1,5 +1,33 @@
 import { test, expect } from '@playwright/test';
 
+test('opening a new note cannot pull focus back from the text field on the next frame', async ({ page }) => {
+  await page.goto('/?demo=1&fixture=empty');
+  const create = page.getByRole('main').getByRole('button', { name: 'New note', exact: true });
+  await expect(create).toBeVisible();
+  // Move focus as soon as the editor mounts, before the next animation frame.
+  await create.evaluate(button => new Promise<void>(resolve => {
+    const observer = new MutationObserver(() => {
+      const body = document.querySelector<HTMLTextAreaElement>('main textarea');
+      if (!body) return;
+      observer.disconnect();
+      body.focus();
+      requestAnimationFrame(() => resolve());
+    });
+    observer.observe(document.querySelector('main')!, { childList: true, subtree: true });
+    (button as HTMLButtonElement).click();
+  }));
+  const body = page.getByRole('textbox', { name: 'Note text', exact: true });
+  await expect(body).toBeFocused();
+  await page.keyboard.insertText('First line\nВторая строка');
+  await expect(body).toHaveValue('First line\nВторая строка');
+  const title = page.getByRole('textbox', { name: 'Note title', exact: true });
+  await expect(title).toHaveValue('');
+  await page.getByRole('button', { name: 'New note', exact: true }).first().click();
+  await page.getByRole('button', { name: 'Discard changes', exact: true }).click();
+  await expect(title).toBeFocused();
+  await expect(body).toHaveValue('');
+});
+
 test('empty library creates a folder and a real editable note, navigation protects drafts', async ({ page }) => {
   await page.goto('/?demo=1&fixture=empty');
   await expect(page.getByText('Demo library', { exact: true })).toBeVisible();

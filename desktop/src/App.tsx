@@ -2,7 +2,7 @@ import { TranscriptionPanel } from './TranscriptionPanel';
 import { SpeechModelPanel } from './SpeechModelPanel';
 import { SpeechCheckPanel } from './SpeechCheckPanel';
 import { ImportHistoryPanel } from './ImportHistoryPanel';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { api, connected, demoMode, featureCommand } from './api';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -33,7 +33,8 @@ function Dialog({ title, children, close, closeLabel = 'Close', wide = false }: 
   const ref = useRef<HTMLDivElement>(null);
   const closeRef = useRef(close);
   closeRef.current = close;
-  useEffect(() => {
+  // Restore focus before the next editor runs its own layout effects.
+  useLayoutEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     const dialog = ref.current;
     const focusable = () => Array.from(dialog?.querySelectorAll<HTMLElement>('button:not(:disabled), input, select, textarea, [tabindex="0"]') || []);
@@ -112,6 +113,12 @@ export default function App() {
   const [searchTruncated, setSearchTruncated] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const titleRef = useRef<HTMLInputElement>(null);
+  const focusNewTitle = useRef(false);
+  useLayoutEffect(() => {
+    if (!focusNewTitle.current) return;
+    focusNewTitle.current = false;
+    titleRef.current?.focus();
+  }, [draft]);
   const detailSequence = useRef(0);
   const dirty = isDirty(draft, original);
   const folderDirty = !!folderEditor && folderEditor.name !== (folderEditor.folder?.name || '');
@@ -364,8 +371,8 @@ export default function App() {
   const newNote = (meetingId?: string) => requestNavigation(() => {
     const targetMeeting = meetingId ? workspace?.meetings.find(item => item.id === meetingId) : undefined;
     setSection('notes'); setSelection(null); setSearchOpen(false); setSearch('');
+    focusNewTitle.current = true;
     setDraft({ title: '', text: '', folderId: targetMeeting?.folderId || folderId, meetingId }); setOriginal(null); setSaveError(null);
-    requestAnimationFrame(() => titleRef.current?.focus());
   });
   const saveNote = async (): Promise<boolean> => {
     if (!draft || saving) return false;
