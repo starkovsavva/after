@@ -10,7 +10,7 @@ import Foundation
 import AfterCore
 import SwiftUI
 
-/// Disposable metadata and actual native controls; no account or model access.
+/// Disposable metadata and native controls. Only explicit voice fixtures run a local model.
 @MainActor
 enum ContextsNativeChecks {
     @MainActor private final class Appearance: ObservableObject { @Published var dark = false }
@@ -319,9 +319,13 @@ enum ContextsNativeChecks {
                 ($0.object as? NSButtonCell)?.controlView as? NSButton ?? $0.object as? NSButton
             }.first { $0.title == title && $0.isEnabled && $0.window === sheet && sheet.isKeyWindow }
         }
-        try await wait(panel) { button() != nil }
-        guard let action = button() else { throw AppError.message("Speaker alert button missing: " + title) }
-        action.performClick(nil)
+        // wait() yields to AppKit after success. Click in the same main-actor
+        // turn as the enabled/key-window check, before that yield can move focus.
+        try await wait(panel) {
+            guard let action = button() else { return false }
+            action.performClick(nil)
+            return true
+        }
     }
     private static func verifyTemplateRetry(app: AppStore, meeting: Meeting, window: NSWindow, root: URL, appearance: Appearance) async throws {
         let notes = app.notes
@@ -369,9 +373,11 @@ enum ContextsNativeChecks {
         try press(window, "notes.context.save")
         postKey(window, character: "\r", code: 36)
         try await wait(window) { window.attachedSheet == nil && !UnsavedEditorRegistry.hasUnsaved }
-        notes.reload()
-        try expect(notes.context(for: meeting.id).revision == partial.revision && notes.notes(for: meeting.id).count == noteCount + 1,
-                   "Retry must create exactly one note without a redundant context write, including a second queued default action")
+        try expect(notes.reload(), "Failed to reload the disposable library after retry")
+        let retryRevision = notes.context(for: meeting.id).revision
+        let retryCount = notes.notes(for: meeting.id).count
+        try expect(retryRevision == partial.revision && retryCount == noteCount + 1,
+                   "Retry with queued default action: context revision \(partial.revision) → \(retryRevision), notes \(noteCount) → \(retryCount), expected exactly one new note and no new revision")
         try expect(notes.notes(for: meeting.id).filter { $0.text == template.body }.count == 1, "The complete template body must persist exactly once")
         let reopened = NotesStore(root: root)
         try expect(reopened.context(for: meeting.id) == notes.context(for: meeting.id) && reopened.notes(for: meeting.id).contains { $0.text == template.body },
