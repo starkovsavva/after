@@ -7,11 +7,11 @@ use rust_stemmers::{Algorithm, Stemmer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File};
 use std::hash::{BuildHasher, RandomState};
 use std::io::Read;
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -603,9 +603,11 @@ fn search_batch_scoped(
     }
     private_directory(root)?;
     let manual = include_manual_notes && requests.iter().any(|r| !r.expression.is_empty() && r.includes_manual());
+    // Reading the workspace may finish a pending correction and replace
+    // summary.json. Recover before syncing the derived meeting index.
+    let mut warnings = Vec::new();
+    let profiles = SearchProfiles::load(root, manual, &mut warnings)?;
     if requests.iter().all(|r| r.expression.is_empty() || r.manual_only()) {
-        let mut warnings = Vec::new();
-        let profiles = SearchProfiles::load(root, manual, &mut warnings)?;
         let results = requests.iter().map(|request| {
             if request.expression.is_empty() { return Ok(empty_result()); }
             let (total, hits) = profiles.manual_hits(root, request, folder_id)?;
@@ -625,9 +627,8 @@ fn search_batch_scoped(
         if fs::symlink_metadata(&sidecar).is_ok() { drop(regular_private(&sidecar)?); }
     }
     let (mut connection,rebuilt) = open_index(&database)?;
-    let mut warnings = sync(&mut connection,root,&lexicon)?;
+    warnings.extend(sync(&mut connection,root,&lexicon)?);
     if rebuilt { warnings.push("Повреждённый индекс поиска восстановлен по исходным заметкам и встречам.".into()); }
-    let profiles = SearchProfiles::load(root, manual, &mut warnings)?;
     let transaction = connection.transaction()?;
     profile_visibility(&transaction, &profiles)?;
     let results = requests.iter().map(|request| {
@@ -749,6 +750,31 @@ mod tests {
     }
     fn transcript(dir:&Path, content:&str) {
         atomic_json(&dir.join("transcript.json"),&json!({"segments":[{"id":7,"start":12.5,"end":19.0,"text":content}]})).unwrap();
+    }
+    #[test]
+    fn first_mixed_search_indexes_the_recovered_summary() {
+        let root = enabled_root();
+        let path = root.path();
+        let dir = meeting(path, "meeting", "Fixture");
+        let meta = snapshot(&dir.join("meta.json"), MAX_META).unwrap().unwrap();
+        let before = json!({"overview":"oldmarker","items":[]});
+        let after = json!({"overview":"freshmarker","items":[]});
+        atomic_json(&dir.join("summary.json"), &before).unwrap();
+        assert_eq!(search(path, "oldmarker", "all", 4).unwrap()["total"], 1);
+        let workspace = crate::notes::list(path).unwrap();
+        let journal = path.join("notes/correction-pending.json");
+        atomic_json(&journal, &json!({
+            "meetingID":"meeting", "beforeMeta":meta, "afterMeta":meta,
+            "beforeSummary":before, "afterSummary":after, "notesChanged":false,
+            "afterWorkspace":workspace
+        })).unwrap();
+        let result = search_batch(path, &[
+            ("freshmarker".into(), "all".into(), 4),
+            ("oldmarker".into(), "all".into(), 4)
+        ]).unwrap();
+        assert!(!journal.exists());
+        assert_eq!(result[0]["total"], 1);
+        assert_eq!(result[1]["total"], 0);
     }
     #[test]
     fn folder_permissions_filter_cards_and_deck_titles_before_total_and_limit() {
