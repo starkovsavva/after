@@ -8,6 +8,7 @@ import AfterPlatformMacOS
 import AppKit
 import Foundation
 import AfterCore
+import AfterLocalization
 import SwiftUI
 
 /// Disposable metadata and native controls. Only explicit voice fixtures run a local model.
@@ -116,7 +117,191 @@ enum ContextsNativeChecks {
         try await verifyInheritedDefault(app: app, template: app.notes.templates.first(where: { $0.name == "План занятия" })!, root: root)
         try await verifySeries(app: app, meeting: lesson, window: window, root: root)
         try await verifyVoiceReference(window: window, root: root)
-        print("10 native context checks passed")
+        try await verifySharedHistory(window: window, root: root)
+        print("11 native context checks passed")
+    }
+
+    private static func verifySharedHistory(window: NSWindow, root: URL) async throws {
+        let app = AppStore(preview: true)
+        app.settings.features.tasks = true
+        app.librarySection = "contexts"
+        let notes = app.notes
+        guard let folder = notes.saveFolder(LibraryFolder(name: "Учёба")) else { throw AppError.message("History folder missing") }
+        app.folderSelection = folder.id
+        let appearance = Appearance()
+        func lesson(_ title: String, days: Int, inFolder: Bool = true) throws -> Meeting {
+            var meeting = Meeting(title: title, source: "lesson.wav")
+            meeting.createdAt = 1797152400 - Double(days * 86400)
+            let path = app.meetingDirectory(meeting.id)
+            try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+            try app.write(meeting, path.appendingPathComponent("meta.json"))
+            if inFolder { try expect(notes.assignMeetingFolder(meeting.id, folderID: folder.id), "History assignment failed") }
+            return meeting
+        }
+        let recent = try lesson("Как рассказать о своём проекте", days: 0)
+        let older = try lesson("Практика собеседования", days: 7)
+        let first = try lesson("Знакомство и планы на месяц", days: 14)
+        let loose = try lesson("Урок с приглашённым преподавателем", days: 3)
+        let hidden = try lesson("Встреча в другой папке", days: 4, inFolder: false)
+        let hiddenCandidate = try lesson("Отдельный разговор", days: 5, inFolder: false)
+        app.reloadLibrary()
+        let project = "Английский"
+        let series = MeetingSeries(name: "Разговорная практика", project: project, person: "Анна", speakerCount: 2)
+        let namesake = MeetingSeries(name: "Разговорная практика по пятницам с носителем языка и группой",
+                                     project: "Французский", person: "Мари", speakerCount: 3)
+        for template in [series, namesake, MeetingSeries(name: "Книжный клуб", person: "Даша", speakerCount: 5)] {
+            try app.saveMeetingSeries(template)
+        }
+        guard let active = app.meetingSeries.first(where: { $0.id == series.id }) else { throw AppError.message("Missing series") }
+        for meeting in [recent, older, first, hidden] {
+            try app.assignSeries(active, to: meeting.id, speakerCount: meeting.id == older.id ? 3 : nil)
+        }
+        var manual = notes.context(for: loose.id)
+        manual.person = "Елена"
+        try expect(notes.saveContext(manual), "Failed to set the manual person")
+        try app.saveSpeakerPlan(context: notes.context(for: loose.id), series: nil, speakerCount: 0)
+        let before = notes.context(for: loose.id)
+        let segment = Segment(id: 1, start: 0, end: 9, speaker: "speaker_1", text: "How would you describe your current project?")
+        try app.write(Transcript(duration: 9, segments: [segment], warnings: [], model: "fixture"),
+                      app.meetingDirectory(recent.id).appendingPathComponent("transcript.json"))
+        let summary = Summary(overview: "Обсудили архитектуру сервиса и потренировались объяснять технические решения на английском.",
+                              items: [], cards: [], provider: "fixture", model: "fixture", generatedAt: 1, warnings: [])
+        try app.write(summary, app.meetingDirectory(recent.id).appendingPathComponent("summary.json"))
+        guard let note = notes.capture(text: "Подготовить два примера работы с очередями.", meetingID: recent.id) else {
+            throw AppError.message("Missing history note")
+        }
+        notes.notice = nil
+        let directory = ContextLibraryIndex(meetings: app.noteMeetings, contexts: notes.workspace.contexts,
+                                            mode: "series", series: app.meetingSeries)
+        try expect(directory.meetings(for: active.id).map(\.id) == [recent.id, older.id, first.id] &&
+                   directory.meetings(for: namesake.id).isEmpty && directory.matching("мари").map(\.id) == [namesake.id],
+                   "History must use the series identity, sort by date and exclude other folders")
+        let view = NSHostingView(rootView: LibraryHarness(app: app, appearance: appearance))
+        view.sizingOptions = []
+        view.frame = window.contentView!.frame
+        window.contentView = view
+        try await wait(window) { ids(window).contains("contexts.series." + recent.id) }
+        try expect(!ids(window).contains("contexts.body." + recent.id), "The history must start compact")
+        try press(window, "contexts.person." + recent.id)
+        try await wait(window) { notes.contextBrowser.mode == "person" && ids(window).contains("contexts.project." + recent.id) }
+        try press(window, "contexts.series." + recent.id)
+        try await wait(window) { ids(window).contains("series.edit." + active.id) && ids(window).contains("contexts.details." + recent.id) }
+        try expect(!ids(window).contains("contexts.open." + hidden.id), "Series history disclosed an out-of-folder meeting")
+        try snapshot(view, root.appendingPathComponent("history-series.png"))
+        try press(window, "contexts.details." + recent.id)
+        try await wait(window) { ids(window).contains("contexts.overview." + recent.id) && ids(window).contains("contexts.note." + note.id) }
+        try snapshot(view, root.appendingPathComponent("history-summary.png"))
+        app.selection = older.id
+        app.loadSelection()
+        app.transcriptSearch = "original search"
+        app.libraryFilter = "собеседования"
+        app.seek(0.5)
+        try press(window, "contexts.speakers." + recent.id)
+        try await wait(window) { ids(window).contains("speakers.meeting") && ids(window).contains("speakers.rename.speaker_1") }
+        try expect(app.librarySection == "contexts" && app.selection == recent.id && app.folderSelection == folder.id &&
+                   notes.contextBrowser.choices["series"] == active.id, "Review left the current selection")
+        try press(window, "speakers.close")
+        try await wait(window) { window.attachedSheet == nil && ids(window).contains("contexts.note." + note.id) }
+        try expect(app.selection == older.id && app.transcriptSearch == "original search" &&
+                   app.playbackTime == 0.5 && app.libraryFilter == "собеседования", "Review reset the previous player, search or filter")
+        app.selection = recent.id
+        app.loadSelection()
+        app.transcriptSearch = "project"
+        try press(window, "contexts.speakers." + recent.id)
+        try await wait(window) { ids(window).contains("speakers.close") }
+        try expect(app.transcriptSearch == "project", "Reopening a speaker panel reset the transcript search")
+        try press(window, "speakers.close")
+        try await wait(window) { window.attachedSheet == nil }
+        try press(window, "contexts.details." + recent.id)
+        try await wait(window) { ids(window).contains("contexts.speakers." + older.id) }
+        try press(window, "contexts.speakers." + older.id)
+        try await wait(window) { ids(window).contains("series.close") }
+        try expect(app.selection == recent.id && app.transcriptSearch == "project", "Planning a meeting without a transcript changed playback")
+        try press(window, "series.close")
+        try await wait(window) { window.attachedSheet == nil && ids(window).contains("series.link") }
+        func chooseExisting() async throws {
+            try press(window, "series.link")
+            try await wait(window) { ids(window).contains("series.link.row." + loose.id) }
+            try expect(!ids(window).contains("series.link.row." + hiddenCandidate.id) &&
+                       !ids(window).contains("series.link.row." + recent.id), "Invalid link candidate")
+            try press(window, "series.link.row." + loose.id)
+            try await wait(window) { ids(window).contains("series.link.preview") && UnsavedEditorRegistry.hasUnsaved }
+        }
+        try await chooseExisting()
+        if let sheet = window.attachedSheet?.contentView { try snapshot(sheet, root.appendingPathComponent("history-attach.png")) }
+        try press(window, "series.link.cancel")
+        try await wait(window) { window.attachedSheet == nil && !UnsavedEditorRegistry.hasUnsaved }
+        try expect(try app.currentSpeakerPlan(for: loose.id).context == before, "Cancelling created a link")
+        try await chooseExisting()
+        let external = NotesStore(root: root)
+        var competing = external.context(for: loose.id)
+        competing.person = "Елена Волкова"
+        try expect(external.saveContext(competing), "Competing lesson edit failed")
+        try press(window, "series.link.save")
+        try await wait(window) { notes.context(for: loose.id).person == competing.person && window.attachedSheet != nil }
+        try expect(try app.currentSpeakerPlan(for: loose.id).context.seriesID == nil, "Stale dialog overwrote concurrent metadata")
+        try press(window, "series.link.cancel")
+        try await wait(window) { window.attachedSheet == nil }
+        try await chooseExisting()
+        try press(window, "series.link.save")
+        try await wait(window) { window.attachedSheet == nil && ids(window).contains("contexts.open." + loose.id) }
+        let committed = try app.currentSpeakerPlan(for: loose.id)
+        try expect(committed.series == active && committed.context.person == competing.person && committed.context.project == project &&
+                   committed.context.folderID == folder.id && committed.context.speakerCount == 0 &&
+                   !app.jobs.contains(objectID: loose.id) && !UnsavedEditorRegistry.hasUnsaved, "Series assignment changed a manual override or ran a job")
+        try press(window, "contexts.entry." + namesake.id)
+        try await wait(window) { ids(window).contains("series.edit." + namesake.id) && !ids(window).contains("contexts.open." + loose.id) }
+        try edit(window, placeholder: L("Фильтр"), value: "Мари")
+        try await wait(window) { ids(window).contains("contexts.clear") && !ids(window).contains("contexts.entry." + active.id) }
+        let language = UILocalizationRuntime.shared
+        let originalLanguage = UILocale().language.languageCode?.identifier ?? "ru"
+        defer { language.setLanguage(originalLanguage) }
+        language.setLanguage("en")
+        try await wait(window) { fieldValue(window, placeholder: "Filter") == "Мари" && ids(window).contains("series.edit." + namesake.id) }
+        try snapshot(view, root.appendingPathComponent("history-filter-en.png"))
+        language.setLanguage(originalLanguage)
+        try press(window, "contexts.clear")
+        try await wait(window) { ids(window).contains("contexts.entry." + active.id) }
+        try press(window, "contexts.entry." + active.id)
+        try await wait(window) { ids(window).contains("contexts.project." + active.id) }
+        try press(window, "contexts.project." + active.id)
+        try await wait(window) { notes.contextBrowser.mode == "project" && ids(window).contains("contexts.edit." + recent.id) }
+        appearance.dark = true
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.setContentSize(NSSize(width: 660, height: 605))
+        try await wait(window) { ids(window).contains("contexts.selection") && ids(window).contains("contexts.details." + recent.id) }
+        try snapshot(view, root.appendingPathComponent("history-compact.png"))
+        // The same manual Auto override must survive the other link route.
+        // This incoming meeting belongs to the project, but has no series yet.
+        let extra = try lesson("Дополнительная практика", days: -1)
+        app.reloadLibrary()
+        var unlinked = notes.context(for: extra.id)
+        unlinked.project = project
+        try expect(notes.saveContext(unlinked), "Could not create an unlinked project meeting")
+        try app.saveSpeakerPlan(context: notes.context(for: extra.id), series: nil, speakerCount: 0)
+        try await wait(window) { ids(window).contains("contexts.speakers." + extra.id) }
+        try press(window, "contexts.speakers." + extra.id)
+        try await wait(window) { ids(window).contains("series.choose") }
+        try await NativePickerChecks.select(title: active.name, identifier: "series.choose", in: roots(window))
+        try await wait(window) { UnsavedEditorRegistry.hasUnsaved }
+        guard let editor = window.attachedSheet else { throw AppError.message("Missing lesson plan") }
+        try press(window, "series.close")
+        try await chooseAlertButton("Отмена", in: editor)
+        try await wait(window) { editor.attachedSheet == nil && ids(window).contains("series.save") }
+        try expect(try app.currentSpeakerPlan(for: extra.id).series == nil && UnsavedEditorRegistry.hasUnsaved,
+                   "Cancel during close must preserve the draft without writing")
+        try press(window, "series.save")
+        try await wait(window) { notes.context(for: extra.id).seriesID == active.id && !UnsavedEditorRegistry.hasUnsaved }
+        try expect(try app.currentSpeakerPlan(for: extra.id).context.speakerCount == 0,
+                   "The speaker panel discarded an explicit automatic count when linking a series")
+        try press(window, "series.close")
+        try await wait(window) { window.attachedSheet == nil && ids(window).contains("contexts.details." + recent.id) }
+        try press(window, "contexts.details." + recent.id)
+        try await wait(window) { ids(window).contains("contexts.note." + note.id) }
+        try press(window, "contexts.note." + note.id)
+        try await wait(window) { app.librarySection == "meetings" && app.selection == recent.id &&
+            app.tab == "notes" && notes.highlightedNoteID == note.id }
+        print("PASS: shared project, person and series history, direct review, planning, cancel, concurrent edit, explicit link, compact layout and exact note target")
     }
 
     private static func verifyVoiceReference(window: NSWindow, root: URL) async throws {
@@ -228,8 +413,8 @@ enum ContextsNativeChecks {
         try press(window, "series.commit")
         try await wait(window) { window.attachedSheet == nil && app.meetingSeries.count == 1 }
         try press(window, "contexts.mode.project")
-        try await wait(window) { ids(window).contains("contexts.series." + id) }
-        try press(window, "contexts.series." + id)
+        try await wait(window) { ids(window).contains("contexts.speakers." + id) }
+        try press(window, "contexts.speakers." + id)
         try await wait(window) { ids(window).contains("series.choose") }
         postKey(window, character: "\u{1b}", code: 53)
         try await wait(window) { window.attachedSheet == nil }
@@ -335,7 +520,14 @@ enum ContextsNativeChecks {
         let previous = notes.context(for: meeting.id), noteCount = notes.notes(for: meeting.id).count
         try await wait(window) { ids(window).contains("contexts.edit." + meeting.id) }
         try press(window, "contexts.edit." + meeting.id)
-        try await wait(window) { ids(window).contains("notes.context.save") && window.attachedSheet?.isKeyWindow == true }
+        try await wait(window) {
+            guard let sheet = window.attachedSheet, ids(window).contains("notes.context.save") else { return false }
+            if !sheet.isKeyWindow {
+                NSApp.activate(ignoringOtherApps: true)
+                sheet.makeKeyAndOrderFront(nil)
+            }
+            return sheet.isKeyWindow
+        }
         try edit(window, placeholder: "Проект", value: "План английского")
         try await wait(window) { fieldValue(window, placeholder: "Проект") == "План английского" }
         try await selectTemplate(window, title: template.name)

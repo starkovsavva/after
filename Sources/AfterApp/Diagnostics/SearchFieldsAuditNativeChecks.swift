@@ -166,7 +166,7 @@ enum SearchFieldsAuditNativeChecks {
             try await audit.surface("trash", source: "Sources/AfterApp/TrashView.swift", placeholder: L("Найти в Корзине"),
                 width: 960, height: 720, dark: dark, view: AnyView(TrashView()))
             for person in [false, true] {
-                try await audit.surface(person ? "contexts-person" : "contexts-project", source: "Sources/AfterApp/NotesViews.swift:NotesContextsView",
+                try await audit.surface(person ? "contexts-person" : "contexts-project", source: "Sources/AfterApp/NotesContextsView.swift:NotesContextsView",
                     placeholder: L("Фильтр"), width: 1040, height: 760, dark: dark,
                     view: AnyView(NotesContextsView(notes: app.notes)), prepare: { host in
                         if person {

@@ -4,33 +4,6 @@ import Foundation
 import AfterCore
 import SwiftUI
 
-/// Project/person labels belong to a meeting context, not a second folder tree.
-struct ContextLibraryIndex {
-    let meetings: [Meeting]
-    let contexts: [MeetingContext]
-    let mode: String
-    static func label(_ context: MeetingContext, mode: String) -> String {
-        (mode == "project" ? context.project : context.person).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-    var labels: [String] {
-        let ids = Set(meetings.map(\.id))
-        var unique: [String: String] = [:]
-        for context in contexts where ids.contains(context.meetingID) {
-            let label = Self.label(context, mode: mode)
-            let key = label.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: UILocale())
-            if !label.isEmpty && unique[key] == nil { unique[key] = label }
-        }
-        return unique.values.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-    }
-    func meetings(for label: String) -> [Meeting] {
-        guard !label.isEmpty else { return [] }
-        let ids = Set(contexts.filter {
-            Self.label($0, mode: mode).compare(label, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
-        }.map(\.meetingID))
-        return meetings.filter { ids.contains($0.id) }.sorted { $0.createdAt > $1.createdAt }
-    }
-}
-
 struct ContextLinkDraft {
     let baseline: MeetingContext
     let mode: String

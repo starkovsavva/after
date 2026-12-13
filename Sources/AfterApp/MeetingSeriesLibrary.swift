@@ -2,106 +2,17 @@ import AfterCore
 import AfterLocalization
 import SwiftUI
 
-struct MeetingSeriesLibrary: View {
-    @EnvironmentObject private var app: AppStore
-    @State private var editing: MeetingSeries?
-    @State private var pendingDelete: MeetingSeries?
-    @State private var pendingForget: MeetingSeries?
-    @State private var query = ""
-    @State private var failure = ""
-
-    var body: some View {
-        let series = app.meetingSeries
-        let matches = series.filter { item in
-            query.isEmpty || [item.name, item.project, item.person].contains { $0.localizedCaseInsensitiveContains(query) }
-        }
-        let groups = Dictionary(grouping: app.noteMeetings, by: { app.notes.context(for: $0.id).seriesID })
-        HStack {
-            Text(L("Выберите серию при записи или импорте. After подставит проект, человека и число участников."))
-                .font(AppTypography.control).foregroundStyle(Ink.secondaryText).fixedSize(horizontal: false, vertical: true)
-            Spacer()
-            Button { editing = MeetingSeries(name: "", speakerCount: 2) } label: {
-                Label(L("Новая серия"), systemImage: "plus")
-            }.accessibilityIdentifier("series.create").disabled(app.isTerminating)
-                .alert(item: $pendingForget) { item in
-                    Alert(title: Text(LF("Забыть образец голоса для серии «{0}»?", arguments: [item.name])),
-                          message: Text(L("After удалит ссылку для всей серии. Записи и подписанные реплики сохранятся.")),
-                          primaryButton: .destructive(Text(L("Забыть"))) {
-                              do { try app.forgetVoice(item); failure = "" }
-                              catch { failure = L(error.localizedDescription); app.notes.reload() }
-                          }, secondaryButton: .cancel(Text(L("Отмена"))))
-                }
-        }
-        .sheet(item: $editing) { series in
-            SeriesSheet(original: series).environmentObject(app)
-        }
-        .alert(item: $pendingDelete) { item in
-            Alert(title: Text(LF("Удалить серию «{0}»?", arguments: [item.name])),
-                  message: Text(L("Встречи во всех папках сохранят свои проекты, людей и число участников. Отменить удаление серии нельзя.")),
-                  primaryButton: .destructive(Text(L("Удалить"))) {
-                      do { try app.deleteMeetingSeries(item); failure = "" }
-                      catch { failure = error.localizedDescription; app.notes.reload() }
-                  }, secondaryButton: .cancel(Text(L("Отмена"))))
-        }
-        if let folder = app.notes.folder(app.folderSelection) {
-            Text(LF("Серии доступны во всей библиотеке. Ниже показаны встречи из папки «{0}».", arguments: [folder.name]))
-                .font(AppTypography.caption).foregroundStyle(.secondary)
-        }
-        if series.count > 7 || !query.isEmpty {
-            TextField(L("Найти серию"), text: $query).afterSearchField()
-        }
-        if !failure.isEmpty { Text(failure).foregroundStyle(Ink.warning).textSelection(.enabled) }
-        if matches.isEmpty {
-            NotesEmpty(title: query.isEmpty ? L("Серий пока нет") : L("Ничего не найдено"),
-                       text: query.isEmpty ? L("Например, для уроков с преподавателем укажите двух участников, включая себя.") : "",
-                       icon: "repeat")
-        }
-        ForEach(matches) { item in
-            let related = groups[item.id] ?? []
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text(item.name).font(AppTypography.heading).lineLimit(2)
-                    if item.calendarKey != nil {
-                        Image(systemName: "calendar").foregroundStyle(Ink.secondaryText)
-                            .accessibilityLabel(L("Связано с повторяющимся событием")).help(L("Связано с повторяющимся событием"))
-                    }
-                    Spacer()
-                    Button(L("Изменить")) { editing = item }.accessibilityIdentifier("series.edit." + item.id)
-                    Button(role: .destructive) { pendingDelete = item } label: { Image(systemName: "trash") }
-                        .accessibilityLabel(L("Удалить серию")).help(L("Удалить серию"))
-                }
-                let count = item.speakerCount == 0 ? L("Авто") : String(item.speakerCount)
-                Text([item.project, item.person, LF("Участников · {0}", arguments: [count])].filter { !$0.isEmpty }.joined(separator: " · "))
-                    .font(AppTypography.control).foregroundStyle(.secondary).textSelection(.enabled)
-                if item.voiceReference != nil {
-                    Button { pendingForget = item } label: {
-                        Label(L("Забыть образец голоса…"), systemImage: "waveform")
-                    }.buttonStyle(.borderless).accessibilityIdentifier("series.forget." + item.id)
-                }
-                if !related.isEmpty {
-                    DisclosureGroup(LF("Встреч: {0}", arguments: [String(related.count)])) {
-                        ForEach(related) { meeting in
-                            Button { app.openMeeting(meeting.id) } label: {
-                                Text(meeting.title).frame(maxWidth: .infinity, alignment: .leading)
-                            }.buttonStyle(.borderless)
-                        }
-                    }
-                }
-            }.padding(16).background(Ink.soft, in: RoundedRectangle(cornerRadius: 10))
-        }
-
-    }
-}
-
-private struct SeriesSheet: View {
+struct SeriesSheet: View {
     @EnvironmentObject private var app: AppStore
     @Environment(\.dismiss) private var dismiss
     let original: MeetingSeries
+    let onSaved: (String) -> Void
     @State private var draft: MeetingSeries
     @State private var failure = ""
     @State private var editorID = UUID()
 
-    init(original: MeetingSeries) {
+    init(original: MeetingSeries, onSaved: @escaping (String) -> Void) {
+        self.onSaved = onSaved
         self.original = original
         _draft = State(initialValue: original)
     }
@@ -109,6 +20,7 @@ private struct SeriesSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(original.revision == 0 ? L("Новая серия") : L("Изменить серию")).font(AppTypography.modalTitle)
+            Text(L("Настройки серии общие для всех папок.")).font(AppTypography.caption).foregroundStyle(.secondary)
             SeriesFields(series: $draft)
             if let key = original.calendarKey {
                 Toggle(L("Выбирать эту серию по календарю"), isOn: Binding(
@@ -134,6 +46,7 @@ private struct SeriesSheet: View {
                 Button(L("Сохранить")) {
                     do {
                         try app.saveMeetingSeries(draft, clearCalendarKey: original.calendarKey != nil && draft.calendarKey == nil)
+                        onSaved(draft.id)
                         dismiss()
                     }
                     catch { failure = error.localizedDescription; app.notes.reload() }
@@ -149,18 +62,35 @@ private struct SeriesSheet: View {
     }
 }
 
-struct MeetingPlanSheet: View {
+struct ClosePlanButton: View {
     @Environment(\.dismiss) private var dismiss
+    let dirty: Bool
+    let identifier: String
+    @State private var discard = false
+
+    var body: some View {
+        Button(L("Закрыть")) {
+            if dirty { discard = true } else { dismiss() }
+        }.keyboardShortcut(.cancelAction).accessibilityIdentifier(identifier)
+            .alert(L("Закрыть без сохранения?"), isPresented: $discard) {
+                Button(L("Не сохранять"), role: .destructive) { dismiss() }
+                Button(L("Отмена"), role: .cancel) {}
+            }
+    }
+}
+
+struct MeetingPlanSheet: View {
     let meeting: Meeting
+    @State private var dirty = false
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 Text(L("Серия и участники")).font(AppTypography.modalTitle)
                 Spacer()
-                Button(L("Закрыть")) { dismiss() }.keyboardShortcut(.cancelAction)
+                ClosePlanButton(dirty: dirty, identifier: "series.close")
             }
             Text(meeting.title).lineLimit(2).foregroundStyle(.secondary)
-            MeetingPlanEditor(meetingID: meeting.id)
+            MeetingPlanEditor(meetingID: meeting.id, onDirtyChange: { dirty = $0 })
         }.padding(24).frame(width: 566).appControlDefaults()
     }
 }

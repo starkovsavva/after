@@ -159,7 +159,11 @@ struct MeetingPlanEditor: View {
                 AfterCompactPicker(L("Серия"), selection: Binding(get: { selected?.id ?? "" }, set: { id in
                     guard id != selected?.id else { return }
                     selected = app.meetingSeries.first { $0.id == id }
-                    count = id == baseline?.context.seriesID ? baseline?.context.speakerCount : nil
+                    // Linking an unassigned recording, like adding it from
+                    // Series, preserves a manual guest count or explicit Auto.
+                    if baseline?.context.seriesID != nil {
+                        count = id == baseline?.context.seriesID ? baseline?.context.speakerCount : nil
+                    }
                     updateSeries = false
                 }), options: [.init(title: L("Без серии"), value: "")] + app.meetingSeries.map {
                     .init(title: $0.name, value: $0.id)

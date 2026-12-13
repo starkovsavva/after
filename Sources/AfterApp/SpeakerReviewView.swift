@@ -7,6 +7,7 @@ struct SpeakerReviewView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
     let meetingID: String
+    var meetingTitle: String? = nil
     @State private var samples: [SpeakerSample] = []
     @State private var history: URL?
     @State private var editingPlan = false
@@ -34,12 +35,15 @@ struct SpeakerReviewView: View {
                         Label(L("История"), systemImage: "clock.arrow.circlepath")
                     }.buttonStyle(.borderless).accessibilityIdentifier("speakers.history")
                 }
-                Button(L("Закрыть")) { dismiss() }.keyboardShortcut(.cancelAction)
-                    .accessibilityIdentifier("speakers.close")
+                ClosePlanButton(dirty: editingPlan, identifier: "speakers.close")
             }
             // A tall creation form or an error must not push the sheet controls off screen.
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    if let meetingTitle {
+                        Text(meetingTitle).font(AppTypography.controlStrong).lineLimit(2).help(meetingTitle)
+                            .accessibilityIdentifier("speakers.meeting")
+                    }
                     if detected >= 10 && detected != store.effectiveSpeakerCount(for: meetingID) {
                         Label(L("After мог разделить один голос на несколько. Проверьте число участников."),
                               systemImage: "exclamationmark.triangle")
@@ -73,7 +77,7 @@ struct SpeakerReviewView: View {
             guard meetingID == store.selection else { return }
             samples = SpeakerSample.make(from: store.transcript?.segments ?? [])
         }
-        .onChange(of: store.selection) { _, id in if id != meetingID { dismiss() } }
+        .onChange(of: store.selection, initial: true) { _, id in if id != meetingID { dismiss() } }
     }
 
     private var plan: some View {
@@ -145,10 +149,14 @@ private struct SpeakerSample: Identifiable {
 }
 
 extension AppStore {
+    func canReviewSpeakers(in id: String) -> Bool {
+        !busy && !isRecording && !isTerminating && !isMeetingMediaProtected(id)
+            && !jobs.contains(objectID: id, kinds: ["transcribe", "diarize"])
+    }
+
     func canEditSpeakers(for id: String?) -> Bool {
         guard let id else { return false }
-        return selection == id && !busy && !isRecording && !isTerminating && !isMeetingMediaProtected(id)
-            && !jobs.contains(objectID: id, kinds: ["transcribe", "diarize"])
+        return selection == id && canReviewSpeakers(in: id)
     }
 }
 

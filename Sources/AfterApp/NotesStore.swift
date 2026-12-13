@@ -48,6 +48,7 @@ final class NotesStore: ObservableObject {
     var hasUnsavedCaptureDrafts: Bool { firstPendingCaptureDraftKey != nil }
     @Published var contextSelection: String?
     var contextMode = "project"
+    var contextBrowser = ContextBrowserSelection()
     private struct Drafts: Codable { var texts: [String: String]; var kinds: [String: String] }
     private var draftSaveTask: Task<Void, Never>?
     private var restoringDrafts = false

@@ -487,7 +487,24 @@ final class AppStore: ObservableObject {
     func selectionDidChange() {
         if loadedSelectionID != selection { loadSelection() }
     }
+    /// A review sheet needs the selected meeting's transcript, but the
+    /// participant plan alone should leave the current player and drafts alone.
+    func prepareSpeakerReview(for id: String) -> Bool {
+        guard canReviewSpeakers(in: id),
+              let current: Transcript = read(meetingDirectory(id).appendingPathComponent("transcript.json")),
+              !current.segments.isEmpty else { return false }
+        if selection != id { selection = id }
+        if loadedSelectionID != id {
+            loadSelection(prepared: (id, current))
+        } else if transcript?.segments != current.segments {
+            transcript = current
+        }
+        return canEditSpeakers(for: id)
+    }
     func loadSelection() {
+        loadSelection(prepared: nil)
+    }
+    private func loadSelection(prepared: (meetingID: String, transcript: Transcript)?) {
         // Removing an AVPlayer observer does not cancel a MainActor task that
         // its callback already queued for the previously loaded recording.
         playbackGeneration = UUID()
@@ -500,7 +517,11 @@ final class AppStore: ObservableObject {
         player = nil; playbackTime = 0
         transcriptSearch = ""
         guard let directory = selectedDirectory else { transcript = nil; summary = nil; return }
-        transcript = read(directory.appendingPathComponent("transcript.json"))
+        if let prepared, prepared.meetingID == selection {
+            transcript = prepared.transcript
+        } else {
+            transcript = read(directory.appendingPathComponent("transcript.json"))
+        }
         summary = read(directory.appendingPathComponent("summary.json"))
         examples = read(directory.appendingPathComponent("examples.json")) ?? [:]
         reviews = read(directory.appendingPathComponent("review-state.json")) ?? [:]
