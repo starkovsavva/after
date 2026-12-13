@@ -33,6 +33,29 @@ enum MeetingRenameNativeChecks {
             try app.write(meeting, directory.appendingPathComponent("meta.json"))
         }
         app.reloadLibrary(); app.selection = first.id; app.loadSelection(); app.tab = "notes"
+        var changed = second
+        changed.duration = 17
+        try app.write(changed, app.meetingDirectory(second.id).appendingPathComponent("meta.json"))
+        var unrelated = first
+        unrelated.duration = 123
+        try app.write(unrelated, app.meetingDirectory(first.id).appendingPathComponent("meta.json"))
+        let config = JobConfiguration(command: "example", meetingID: second.id, extra: [], input: nil, settings: app.settings)
+        let event = MeetingJobChanges(root: app.root, configurations: [config, config])
+        try expect(event.ids == [second.id], "Duplicate completions must coalesce")
+        app.refreshCompletedJobs(MeetingJobChanges(root: root.appendingPathComponent("other"), configurations: [config]))
+        try expect(app.meetings.first { $0.id == second.id }?.duration == 0, "Other libraries cannot refresh this window")
+        app.refreshCompletedJobs(event)
+        try expect(app.selected?.duration == 420 && app.meetings.first { $0.id == second.id }?.duration == 17,
+                   "A completed meeting must not reload the selected, unrelated meeting")
+        var other = config
+        other.command = "voice-plan"
+        app.refreshCompletedJobs(MeetingJobChanges(root: app.root, configurations: [config, other]))
+        try expect(app.selected?.duration == 123, "Unknown scopes require full reconciliation")
+        try app.write(first, app.meetingDirectory(first.id).appendingPathComponent("meta.json"))
+        try app.write(second, app.meetingDirectory(second.id).appendingPathComponent("meta.json"))
+        app.refreshCompletedJobs(nil)
+        try expect(app.selected?.duration == 420, "Legacy notifications still reconcile")
+        print("PASS: completion IDs, library scope, selected meeting isolation and full reconciliation")
         let host = Host(AnyView(MainView().environmentObject(app)), width: 1260, height: 820)
         defer {
             for id in Array(app.meetingTitleEdits.drafts.keys) { app.meetingTitleEdits.cancel(id) }

@@ -69,8 +69,14 @@ pub fn atomic_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> 
     let temporary = parent.join(format!(".posle-{}.tmp", Uuid::new_v4()));
     let result = (|| -> Result<()> {
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
-        serde_json::to_writer_pretty(&mut file, value)?;
-        file.write_all(b"\n")?;
+        // A pretty JSON encoder emits many small tokens. Report a failed flush
+        // before fsync and rename, never from BufWriter's best-effort Drop.
+        {
+            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, &mut file);
+            serde_json::to_writer_pretty(&mut writer, value)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+        }
         file.sync_all()?;
         fs::rename(&temporary, path)?;
         // Some file systems do not implement directory fsync. The file itself
@@ -120,6 +126,12 @@ pub(crate) fn compatible_meta(mut meta: Value, folder_id: &str) -> Result<Value>
         .map(|(key, value)| (key.clone(), value.clone())).collect();
     validate_patch(&known_fields)?;
     Ok(meta)
+}
+
+/// Same schema and limits as a full list, with no sibling enumeration.
+pub fn meeting_metadata(root: &Path, id: &str) -> Result<Value> {
+    let path = meeting_directory(root, id)?.join("meta.json");
+    compatible_meta(regular_json_limited(&path, 1_048_576)?, id)
 }
 
 /// Ignore an individual damaged entry without making the entire library unusable.
@@ -437,6 +449,44 @@ mod tests {
         assert_eq!(fs::metadata(directory.join("meta.json")).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(meta["title"], "Встреча");
         assert_eq!(list_meetings(&root).unwrap(), vec![meta]);
+    }
+
+    #[test]
+    fn one_meeting_matches_list_defaults_and_rejects_mismatched_metadata() {
+        let temp = TestDirectory::new();
+        let meta = temp.meeting();
+        let root = temp.0.join("data");
+        let id = meta["id"].as_str().unwrap();
+        let path = meeting_directory(&root, id).unwrap().join("meta.json");
+        let mut legacy = json!({"id":id, "title":"old", "source":"source.mp3", "createdAt":1});
+        atomic_json(&path, &legacy).unwrap();
+        let read = |key: &str| crate::request(&json!({"root":root,"command":"meeting-metadata","id":key}));
+        assert_eq!(read(id).unwrap(), list_meetings(&root).unwrap()[0]);
+        assert!(read("../outside").is_err());
+        assert!(read("missing").is_err());
+        legacy["id"] = json!("another");
+        atomic_json(&path, &legacy).unwrap();
+        assert!(read(id).is_err());
+    }
+
+    #[test]
+    fn buffered_json_preserves_pretty_bytes_and_an_earlier_commit_on_error() {
+        struct Broken;
+        impl Serialize for Broken {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> std::result::Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("synthetic serialization failure"))
+            }
+        }
+        let temp = TestDirectory::new();
+        let path = temp.0.join("state.json");
+        let value = json!({"text":"Текст\n😺".repeat(22000),"numbers":[1,2.25]});
+        atomic_json(&path, &value).unwrap();
+        let mut bytes = serde_json::to_vec_pretty(&value).unwrap();
+        bytes.push(b'\n');
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(atomic_json(&path, &("partial".repeat(14000), Broken)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
     }
 
     #[test]

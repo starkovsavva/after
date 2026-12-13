@@ -110,6 +110,7 @@ fn connection(root: &Path) -> Result<Connection> {
     c.execute_batch("PRAGMA secure_delete=ON;PRAGMA journal_mode=DELETE;
     CREATE TABLE IF NOT EXISTS generations(id TEXT PRIMARY KEY,manifest TEXT NOT NULL,complete INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS vectors(generation TEXT NOT NULL,id TEXT NOT NULL,content_hash TEXT NOT NULL,source TEXT NOT NULL,vector BLOB NOT NULL,PRIMARY KEY(generation,id));
+    CREATE TABLE IF NOT EXISTS pending_vectors(id TEXT PRIMARY KEY,content_hash TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
     Ok(c)
 }
@@ -856,6 +857,80 @@ pub(crate) fn manual_suggestion_threshold(root: &Path, expected_manifest: &str) 
     }
 }
 
+// The exclusive refresh lock protects a single staging queue. Its generation
+// covers the exact manifest and every sorted (id, content_hash) pair. The queue
+// cannot supply text or permissions: both come from the live corpus on each call.
+fn plan_vectors(
+    db: &mut Connection,
+    g: &str,
+    m: &str,
+    docs: &[EmbeddingDocument],
+    root: &Path,
+    features: &crate::domain::config::AppFeatures,
+) -> Result<()> {
+    let ready: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM state s JOIN generations g ON g.id=s.value
+         WHERE s.key='plan' AND s.value=?1 AND g.manifest=?2)
+         AND (SELECT COUNT(*) FROM pending_vectors) +
+             (SELECT COUNT(*) FROM vectors WHERE generation=?1) = ?3",
+        params![g, m, docs.len() as i64],
+        |r| r.get(0),
+    )?;
+    if ready {
+        return Ok(());
+    }
+    let tx = db.transaction()?;
+    tx.execute(
+        "INSERT OR IGNORE INTO generations(id,manifest) VALUES(?1,?2)",
+        params![g, m],
+    )?;
+    tx.execute("DELETE FROM pending_vectors", [])?;
+    {
+        let mut reuse = tx.prepare(
+            "INSERT OR IGNORE INTO vectors(generation,id,content_hash,source,vector)
+             SELECT ?1,id,content_hash,?2,vector FROM vectors
+             WHERE id=?3 AND content_hash=?4
+             AND generation IN (SELECT id FROM generations WHERE manifest=?5) LIMIT 1",
+        )?;
+        let mut enqueue = tx.prepare(
+            "INSERT INTO pending_vectors(id,content_hash)
+             SELECT ?2,?3 WHERE NOT EXISTS (SELECT 1 FROM vectors
+             WHERE generation=?1 AND id=?2 AND content_hash=?3)",
+        )?;
+        for doc in docs {
+            reuse.execute(params![g, doc.source.to_string(), doc.id, doc.content_hash, m])?;
+            enqueue.execute(params![g, doc.id, doc.content_hash])?;
+        }
+    }
+    // Keep at most one active and one staging generation after source edits.
+    tx.execute("DELETE FROM vectors WHERE generation<>?1 AND generation<>COALESCE((SELECT value FROM state WHERE key='active'),'')",[g])?;
+    tx.execute("DELETE FROM generations WHERE id<>?1 AND id<>COALESCE((SELECT value FROM state WHERE key='active'),'')",[g])?;
+    tx.execute("INSERT OR REPLACE INTO state(key,value) VALUES('plan',?1)", [g])?;
+    unchanged_features(root, features)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn pending_documents<'a>(
+    db: &Connection,
+    docs: &'a [EmbeddingDocument],
+    maximum: usize,
+) -> Result<Vec<&'a EmbeddingDocument>> {
+    let mut statement = db.prepare("SELECT id,content_hash FROM pending_vectors ORDER BY id LIMIT ?1")?;
+    let mut rows = statement.query([maximum as i64])?;
+    let mut missing = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let hash: String = row.get(1)?;
+        let doc = docs.binary_search_by(|doc| doc.id.cmp(&id)).ok()
+            .map(|index| &docs[index])
+            .filter(|doc| doc.content_hash == hash)
+            .context("Очередь смыслового индекса устарела. Перестройте индекс.")?;
+        missing.push(doc);
+    }
+    Ok(missing)
+}
+
 fn refresh(root: &Path, input: &Value) -> Result<Value> {
     let feature_snapshot = enabled_features(root)?;
     let c = config(root)?;
@@ -877,31 +952,9 @@ fn refresh(root: &Path, input: &Value) -> Result<Value> {
     let g = generation(&c, &docs);
     unchanged_features(root, &feature_snapshot)?;
     let mut db = connection(root)?;
-    db.execute(
-        "INSERT OR IGNORE INTO generations(id,manifest) VALUES(?1,?2)",
-        params![g, m],
-    )?;
-    // Reuse unchanged vectors ONLY for the exact model/template/chunker manifest.
-    let transaction = db.transaction()?;
-    for d in &docs {
-        transaction.execute("INSERT OR IGNORE INTO vectors(generation,id,content_hash,source,vector) SELECT ?1,id,content_hash,?2,vector FROM vectors WHERE id=?3 AND content_hash=?4 AND generation IN (SELECT id FROM generations WHERE manifest=?5) LIMIT 1",params![g,d.source.to_string(),d.id,d.content_hash,m])?;
-    }
-    // Keep at most one active and one staging generation. A source edit during
-    // indexing must not accumulate abandoned private text or unbounded vectors.
-    transaction.execute("DELETE FROM vectors WHERE generation<>?1 AND generation<>COALESCE((SELECT value FROM state WHERE key='active'),'')",[&g])?;
-    transaction.execute("DELETE FROM generations WHERE id<>?1 AND id<>COALESCE((SELECT value FROM state WHERE key='active'),'')",[&g])?;
-    unchanged_features(root, &feature_snapshot)?;
-    transaction.commit()?;
-    let present: HashSet<String> = db
-        .prepare("SELECT id FROM vectors WHERE generation=?1")?
-        .query_map([&g], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    plan_vectors(&mut db, &g, &m, &docs, root, &feature_snapshot)?;
     let maximum = input["maxDocuments"].as_u64().unwrap_or(32).clamp(1, 32) as usize;
-    let missing = docs
-        .iter()
-        .filter(|d| !present.contains(&d.id))
-        .take(maximum)
-        .collect::<Vec<_>>();
+    let missing = pending_documents(&db, &docs, maximum)?;
     let mut added = 0;
     for pending_batch in missing.chunks(8) {
         unchanged_features(root, &feature_snapshot)?;
@@ -937,6 +990,10 @@ fn refresh(root: &Path, input: &Value) -> Result<Value> {
         for (d, v) in batch.iter().zip(vectors) {
             if current(root, &d.source) {
                 transaction.execute("INSERT OR REPLACE INTO vectors(generation,id,content_hash,source,vector) VALUES(?1,?2,?3,?4,?5)",params![g,d.id,d.content_hash,d.source.to_string(),blob(&v)])?;
+                ensure!(transaction.execute(
+                    "DELETE FROM pending_vectors WHERE id=?1 AND content_hash=?2",
+                    params![d.id, d.content_hash],
+                )? == 1, "Очередь смыслового индекса изменилась");
                 added += 1;
             }
         }
@@ -948,7 +1005,8 @@ fn refresh(root: &Path, input: &Value) -> Result<Value> {
         [&g],
         |r| r.get::<_, i64>(0),
     )? as usize;
-    let complete = count == docs.len();
+    let complete = count == docs.len()
+        && !db.query_row("SELECT EXISTS(SELECT 1 FROM pending_vectors)", [], |r| r.get::<_, bool>(0))?;
     if complete {
         ensure!(
             manifest(&config(root)?) == m && config(root)?.enabled,

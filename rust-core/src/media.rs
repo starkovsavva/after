@@ -314,6 +314,7 @@ fn ffmpeg(binary: &Path, arguments: Vec<String>) -> Result<()> {
     let mut command = Command::new(binary);
     command
         .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-xerror", "-abort_on", "empty_output_stream"])
         .args(arguments)
         .stdout(Stdio::null());
     execute(command)
@@ -380,6 +381,36 @@ fn source_stamp(file: &File) -> Result<(u64, u64, u64, i64, i64)> {
     Ok((m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
 }
 
+const INVALID_TRACKS: &str =
+    "Не удалось проверить дорожки записи. Исходная запись сохранена. Повторите обработку.";
+
+fn capture_flags(meta: &Value) -> Result<(bool, bool)> {
+    let flag = |name: &str| match meta.get(name) {
+        None => Ok(false), // Legacy single-track recordings.
+        Some(value) => value.as_bool().context(INVALID_TRACKS),
+    };
+    Ok((flag("recordingTracks")?, flag("hasVideo")?))
+}
+
+// Decode every audio stream before committing. For video we require readable
+// packets but avoid decoding an entire screen capture a second time.
+fn verify_outputs(binary: &Path, temp: &Path, outputs: &[&str]) -> Result<()> {
+    let mut args = Vec::new();
+    for name in outputs {
+        let output = temp.join(name);
+        ensure!(regular(&output)?.metadata()?.len() > 0, INVALID_TRACKS);
+        args.extend(["-i".into(), path(&output)]);
+    }
+    for (index, name) in outputs.iter().enumerate() {
+        args.extend(["-map".into(), format!("{index}:a:0")]);
+        if *name == "video.mp4" {
+            args.extend(["-map".into(), format!("{index}:v:0"), "-c:v".into(), "copy".into()]);
+        }
+    }
+    args.extend(["-f".into(), "null".into(), "-".into()]);
+    ffmpeg(binary, args)
+}
+
 pub fn finalize(root: &Path, directory: &Path) -> Result<()> {
     let _signals = Signals::install()?;
     let lock = OpenOptions::new()
@@ -401,6 +432,7 @@ pub fn finalize(root: &Path, directory: &Path) -> Result<()> {
     let Some(name) = captured_source(&meta)? else {
         return Ok(());
     };
+    let (dual, video) = capture_flags(&meta)?;
     let source = directory.join(name);
     let input = regular(&source)?;
     let stamp = source_stamp(&input)?;
@@ -412,13 +444,14 @@ pub fn finalize(root: &Path, directory: &Path) -> Result<()> {
     progress("Сохраняю встречу в MP3…", 0.1)?;
     audio_wave(&binary, &source, &system, 0, true)?;
     audio_wave(&binary, &system, &temp.join("audio.wav"), 0, false)?;
-    let mut dual = meta["recordingTracks"].as_bool().unwrap_or(false);
-    if dual && audio_wave(&binary, &source, &mic, 1, true).is_err() {
-        check_cancelled()?;
-        dual = false;
-    }
     let (bitrate, isolated) = quality(&meta);
     let playback = if dual {
+        // The second stream is part of the recording contract. A failed
+        // extraction (including disk exhaustion) cannot downgrade the job.
+        if let Err(error) = audio_wave(&binary, &source, &mic, 1, true) {
+            check_cancelled()?;
+            return Err(error.context("Не удалось прочитать дорожку микрофона. Исходная запись сохранена. Повторите обработку."));
+        }
         audio_wave(&binary, &mic, &temp.join("microphone.wav"), 0, false)?;
         ffmpeg(
             &binary,
@@ -463,7 +496,6 @@ pub fn finalize(root: &Path, directory: &Path) -> Result<()> {
             path(&temp.join("recording.mp3")),
         ],
     )?;
-    let video = meta["hasVideo"].as_bool().unwrap_or(false);
     if video {
         progress("Сохраняю видео MP4…", 0.8)?;
         ffmpeg(
@@ -489,21 +521,6 @@ pub fn finalize(root: &Path, directory: &Path) -> Result<()> {
             ],
         )?;
     }
-    check_cancelled()?;
-    ensure!(
-        source_stamp(&regular(&source)?)? == stamp && source_stamp(&input)? == stamp,
-        "Исходная запись изменилась. Повторите обработку."
-    );
-    let _publication_lock = crate::storage::meeting_lock(directory)?;
-    check_cancelled()?;
-    let mut current = metadata(directory)?;
-    ensure!(
-        current["source"] == meta["source"]
-            && current["hasVideo"] == meta["hasVideo"]
-            && current["recordingTracks"] == meta["recordingTracks"]
-            && current["recordingAudioQuality"] == meta["recordingAudioQuality"],
-        "Настройки записи изменились. Повторите обработку."
-    );
     let mut outputs = vec!["recording.mp3", "audio.wav"];
     if dual {
         outputs.extend(["microphone.wav", "system.m4a", "microphone.m4a"]);
@@ -511,8 +528,30 @@ pub fn finalize(root: &Path, directory: &Path) -> Result<()> {
     if video {
         outputs.push("video.mp4");
     }
-    for name in outputs {
+    if let Err(error) = verify_outputs(&binary, temp, &outputs) {
+        check_cancelled()?;
+        return Err(error.context(INVALID_TRACKS));
+    }
+    for name in &outputs {
         regular(&temp.join(name))?.sync_all()?;
+    }
+    check_cancelled()?;
+    let _publication_lock = crate::storage::meeting_lock(directory)?;
+    check_cancelled()?;
+    ensure!(
+        source_stamp(&regular(&source)?)? == stamp && source_stamp(&input)? == stamp,
+        "Исходная запись изменилась. Повторите обработку."
+    );
+    let mut current = metadata(directory)?;
+    ensure!(
+        current["id"] == meta["id"]
+            && current["source"] == meta["source"]
+            && current["hasVideo"] == meta["hasVideo"]
+            && current["recordingTracks"] == meta["recordingTracks"]
+            && current["recordingAudioQuality"] == meta["recordingAudioQuality"],
+        "Настройки записи изменились. Повторите обработку."
+    );
+    for name in outputs {
         fs::rename(temp.join(name), directory.join(name))?;
     }
     current["source"] = json!("recording.mp3");
@@ -520,13 +559,27 @@ pub fn finalize(root: &Path, directory: &Path) -> Result<()> {
     crate::storage::atomic_json(&directory.join("meta.json"), &current)?;
     // A failed deletion only leaves a recoverable redundant source. Never report
     // conversion failure after successful publication of all media and metadata.
-    let _ = fs::remove_file(source);
+    if regular(&source).and_then(|f| source_stamp(&f)).ok() == Some(stamp) {
+        let _ = fs::remove_file(source);
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_malformed_track_count_never_authorizes_a_single_track_export() {
+        assert_eq!(capture_flags(&json!({})).unwrap(), (false, false));
+        assert_eq!(
+            capture_flags(&json!({"recordingTracks": true, "hasVideo": false})).unwrap(),
+            (true, false)
+        );
+        for value in [json!(null), json!("false"), json!(1)] {
+            assert!(capture_flags(&json!({"recordingTracks": value})).is_err());
+            assert!(capture_flags(&json!({"hasVideo": value})).is_err());
+        }
+    }
     #[test]
     fn source_names_cannot_escape_and_finalized_or_imported_media_is_noop() {
         for name in [

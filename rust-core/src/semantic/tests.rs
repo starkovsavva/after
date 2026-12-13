@@ -636,6 +636,52 @@ fn generation_is_atomic_model_change_rejects_old_vectors_and_chunks_reuse() {
     );
 }
 #[test]
+fn pending_vectors_resume_without_replanning_and_commit_with_each_vector() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let fixture = Fixture::start();
+    configure(&root, &fixture.config());
+    note(&root, "a", "Starter");
+    let active = refresh(&root, &json!({})).unwrap()["generation"].clone();
+    note(&root, "b", "Budget");
+    note(&root, "c", "Resilience");
+    let one = json!({"maxDocuments":1});
+    let first = refresh(&root, &one).unwrap();
+    assert_eq!(first["indexed"], 2, "one active vector reused");
+    assert_eq!(first["added"], 1);
+    assert_eq!(first["complete"], false);
+    let db = connection(&root).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER forbid_replan BEFORE INSERT ON pending_vectors
+         BEGIN SELECT RAISE(ABORT,'unexpected replan'); END;
+         CREATE TRIGGER interrupt_batch BEFORE DELETE ON pending_vectors
+         BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+    ).unwrap();
+    assert!(refresh(&root, &one).unwrap_err().to_string().contains("interrupted"));
+    let state: (i64, i64, String) = db.query_row(
+        "SELECT (SELECT count(*) FROM pending_vectors),
+         (SELECT count(*) FROM vectors WHERE generation=?1),
+         (SELECT value FROM state WHERE key='active')",
+        [first["generation"].as_str().unwrap()],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).unwrap();
+    assert_eq!(state, (1, 2, active.as_str().unwrap().to_owned()));
+    db.execute_batch("DROP TRIGGER interrupt_batch").unwrap();
+    let finished = refresh(&root, &one).unwrap();
+    assert_eq!(finished["complete"], true);
+    assert_eq!(finished["added"], 1);
+    assert_eq!(finished["indexed"], 3);
+    assert_eq!(finished["generation"], first["generation"]);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 4);
+    // Older indexes have no queue. Reconstruct the plan without re-embedding.
+    db.execute_batch("DROP TABLE pending_vectors; DELETE FROM state WHERE key='plan'").unwrap();
+    let reopened = refresh(&root, &one).unwrap();
+    assert_eq!(reopened["complete"], true);
+    assert_eq!(reopened["added"], 0);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 4);
+}
+
+#[test]
 fn embeddings_reject_bad_vectors_and_cloud_without_consent() {
     assert!(normalize(&json!([0, 0, 0]), 3).is_err());
     assert!(normalize(&json!([1, 2]), 3).is_err());

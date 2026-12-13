@@ -5,6 +5,7 @@ import json
 import os
 import stat
 import struct
+import subprocess
 import sys
 import types
 import tempfile
@@ -70,10 +71,13 @@ class EngineTests(unittest.TestCase):
         summary = self.root / "summary.json"
         before_transcript = b'{ "previous" : "transcript" }\n'
         before_summary = b'{ "previous" : "summary", "futureField": [1, 2] }\n'
+        original_atomic = engine.atomic
         for failure in (OSError("transcript disk full"), KeyboardInterrupt()):
             transcript.write_bytes(before_transcript)
             summary.write_bytes(before_summary)
             def commit(path, _value):
+                if path.name == engine._PENDING:
+                    return original_atomic(path, _value)
                 self.assertEqual(path, transcript)
                 self.assertFalse(summary.exists())
                 retired, = self.root.glob(".posle-retired-summary-*")
@@ -96,10 +100,13 @@ class EngineTests(unittest.TestCase):
         transcript.write_bytes(b'{"previous": "transcript"}')
         summary.write_bytes(b'{"previous": "summary"}')
         before = transcript.read_bytes(), summary.read_bytes()
-        with patch.object(engine.os, "replace", side_effect=PermissionError("retirement denied")), \
-                patch.object(engine, "atomic") as commit, self.assertRaises(PermissionError):
+        replace = engine.os.replace
+        def fail_retirement(source, target):
+            if source == summary:
+                raise PermissionError("retirement denied")
+            return replace(source, target)
+        with patch.object(engine.os, "replace", side_effect=fail_retirement), self.assertRaises(PermissionError):
             engine._publish_transcription(self.root, {"new": "transcript"})
-        commit.assert_not_called()
         self.assertEqual((transcript.read_bytes(), summary.read_bytes()), before)
         self.assertEqual(list(self.root.glob(".posle-*")), [])
 
@@ -109,16 +116,115 @@ class EngineTests(unittest.TestCase):
         summary.write_bytes(original)
         replace = engine.os.replace
         def fail_restore(source, target):
+            if target == self.root / "transcript.json":
+                raise OSError("transcript failed")
             if target == summary:
                 raise OSError("restore denied")
             return replace(source, target)
-        with patch.object(engine, "atomic", side_effect=OSError("transcript failed")), \
-                patch.object(engine.os, "replace", side_effect=fail_restore), self.assertRaisesRegex(OSError, "restore denied"):
+        with patch.object(engine.os, "replace", side_effect=fail_restore), self.assertRaisesRegex(OSError, "restore denied"):
             engine._publish_transcription(self.root, {"new": "transcript"})
         retired, = self.root.glob(".posle-retired-summary-*")
         self.assertEqual(retired.read_bytes(), original)
         self.assertEqual(stat.S_IMODE(retired.stat().st_mode), 0o600)
         self.assertFalse((self.root / "transcript.json").exists())
+        with engine._meeting_result_lock(self.root):
+            engine._recover_transcription(self.root)
+        self.assertEqual(summary.read_bytes(), original)
+
+    def _crash_in_publication(self, step):
+        # Exit abruptly after a real rename. No exception handler or finally block runs.
+        code = """
+import os, sys
+from pathlib import Path
+import engine
+root, step = Path(sys.argv[1]), sys.argv[2]
+replace = os.replace
+def crash_after(source, target):
+    replace(source, target)
+    if Path(target).name == step:
+        os._exit(73)
+os.replace = crash_after
+with engine._meeting_result_lock(root), engine.publication():
+    engine._publish_transcription(root, {"text": "новый"})
+"""
+        child = subprocess.run([sys.executable, "-B", "-c", code, str(self.root), step],
+                               cwd=Path(engine.__file__).resolve().parent, env={}, capture_output=True, timeout=15)
+        self.assertEqual(child.returncode, 73, child.stderr)
+
+    def test_interrupted_publication_recovers_on_transcribe_without_repeating_asr(self):
+        transcript = self.root / "transcript.json"
+        summary = self.root / "summary.json"
+        old_summary = b'{ "previous": "summary", "extension": 7 }\n'
+        for step in (engine._PENDING, engine._BACKUP, transcript.name):
+            for old_text in ("старый", "новый"):
+                with self.subTest(step=step, old=old_text):
+                    engine.atomic(transcript, {"text": old_text})
+                    summary.write_bytes(old_summary)
+                    self._crash_in_publication(step)
+                    with patch.object(engine, "finalize_recording", side_effect=RuntimeError("stop after recovery")), \
+                            self.assertRaisesRegex(RuntimeError, "stop after recovery"):
+                        engine.transcribe(self.root, self.root, 0, False)
+                    self.assertFalse((self.root / engine._BACKUP).exists())
+                    self.assertFalse((self.root / engine._PENDING).exists())
+                    with engine._meeting_result_lock(self.root):
+                        engine._recover_transcription(self.root)
+                    if step == transcript.name:
+                        self.assertEqual(engine.load(transcript), {"text": "новый"})
+                        self.assertFalse(summary.exists())
+                    else:
+                        self.assertEqual(engine.load(transcript), {"text": old_text})
+                        self.assertEqual(summary.read_bytes(), old_summary)
+
+    def test_interrupted_publication_keeps_intervening_edits_and_recovery_files(self):
+        transcript = self.root / "transcript.json"
+        summary = self.root / "summary.json"
+        engine.atomic(transcript, {"text": "старый"})
+        summary.write_bytes(b'{"previous":true}')
+        self._crash_in_publication(engine._BACKUP)
+        engine.atomic(transcript, {"text": "правка"})
+        engine.atomic(summary, {"changed": True})
+        with self.assertRaisesRegex(RuntimeError, engine._RECOVERY_ERROR):
+            engine.rediarize(self.root, self.root, 0)
+        self.assertEqual(engine.load(transcript), {"text": "правка"})
+        self.assertEqual(engine.load(summary), {"changed": True})
+        self.assertEqual((self.root / engine._BACKUP).read_bytes(), b'{"previous":true}')
+        self.assertTrue((self.root / engine._PENDING).is_file())
+
+    def test_interrupted_publication_never_uses_an_invalid_backup_or_journal(self):
+        summary, backup, journal = (self.root / name for name in ("summary.json", engine._BACKUP, engine._PENDING))
+        summary.write_bytes(b'{"previous":true}')
+        self._crash_in_publication(engine._BACKUP)
+        original = journal.read_bytes()
+        backup.write_bytes(b'{"edited":true}')
+        with engine._meeting_result_lock(self.root):
+            with self.assertRaisesRegex(RuntimeError, engine._RECOVERY_ERROR):
+                engine._recover_transcription(self.root)
+            self.assertEqual(backup.read_bytes(), b'{"edited":true}')
+            self.assertEqual(journal.read_bytes(), original)
+            backup.write_bytes(b'{"previous":true}')
+            for bad_record in (b"{", b'{"version":1}', b"x" * 2048):
+                journal.write_bytes(bad_record)
+                with self.assertRaisesRegex(RuntimeError, engine._RECOVERY_ERROR):
+                    engine._recover_transcription(self.root)
+                self.assertEqual(backup.read_bytes(), b'{"previous":true}')
+                self.assertEqual(journal.read_bytes(), bad_record)
+                self.assertFalse(summary.exists())
+
+    def test_exception_after_rename_does_not_restore_stale_summary(self):
+        transcript = self.root / "transcript.json"
+        summary = self.root / "summary.json"
+        engine.atomic(transcript, {"text": "old"})
+        engine.atomic(summary, {"old": True})
+        replace = engine.os.replace
+        def late_exception(source, target):
+            replace(source, target)
+            if target == transcript:
+                raise KeyboardInterrupt()
+        with patch.object(engine.os, "replace", side_effect=late_exception), self.assertRaises(KeyboardInterrupt):
+            engine._publish_transcription(self.root, {"text": "new"})
+        self.assertEqual(engine.load(transcript), {"text": "new"})
+        self.assertFalse(summary.exists())
+        self.assertEqual(list(self.root.glob(".posle-*")), [])
 
     def test_transcription_retirement_never_changes_link_target_permissions(self):
         target = self.root / "other-data.json"
@@ -209,9 +315,86 @@ class EngineTests(unittest.TestCase):
                 engine.finalize_recording(self.root)
         self.assertEqual(source.read_bytes(), b"original capture")
         self.assertEqual(engine.load(self.root / "meta.json"), metadata)
-        self.assertTrue((self.root / "recording.mp3").exists())
+        self.assertFalse((self.root / "recording.mp3").exists(), "Do not publish partial media")
         self.assertEqual(list(self.root.glob(".posle-finalize-*")), [])
 
+    def test_microphone_failure_preserves_both_tracks_and_retry_is_idempotent(self):
+        source = self.root / "recording.mov"
+        source.write_bytes(b"system|microphone")
+        meta = self.root / "meta.json"
+        engine.atomic(meta, {"source": source.name, "recordingTracks": True})
+        original = meta.read_bytes()
+        fail = True
+
+        def convert(*args):
+            inputs = [Path(args[i+1]) for i, arg in enumerate(args) if arg == "-i"]
+            if inputs == [source]:
+                stream = args[args.index("-map")+1]
+                if stream == "0:a:1" and fail:
+                    raise RuntimeError("disk limit")
+                data = source.read_bytes().split(b"|")[int(stream[-1])]
+            else:
+                data = b"|".join(item.read_bytes() for item in inputs)
+            Path(args[-1]).write_bytes(data)
+
+        with patch.object(engine, "ffmpeg", side_effect=convert) as media:
+            with self.assertRaisesRegex(RuntimeError, "микрофона"):
+                engine.finalize_recording(self.root)
+            self.assertEqual(source.read_bytes(), b"system|microphone")
+            self.assertEqual(meta.read_bytes(), original)
+            self.assertFalse((self.root / "recording.mp3").exists())
+            self.assertEqual(list(self.root.glob(".posle-finalize-*")), [])
+            fail = False
+            engine.finalize_recording(self.root)
+            media.reset_mock()
+            engine.finalize_recording(self.root)
+            media.assert_not_called()
+        self.assertFalse(source.exists())
+        self.assertEqual(engine.load(meta), {"source": "recording.mp3", "recordingTracks": True})
+        self.assertEqual((self.root / "recording.mp3").read_bytes(), b"system|microphone")
+        self.assertEqual((self.root / "microphone.m4a").read_bytes(), b"microphone")
+
+    def test_output_verification_and_concurrent_source_changes_prevent_publication(self):
+        source = self.root / "recording.mov"
+        meta = self.root / "meta.json"
+        for failure in ("empty", "decode", "source", "settings"):
+            source.write_bytes(b"original")
+            engine.atomic(meta, {"source": source.name, "recordingTracks": True})
+            def convert(*args):
+                out = Path(args[-1])
+                if out.name == "check.null":
+                    if failure == "decode":
+                        raise RuntimeError("bad output")
+                    if failure == "source":
+                        source.write_bytes(b"changed")
+                    if failure == "settings":
+                        engine.atomic(meta, dict(engine.load(meta), recordingTracks=False))
+                    return
+                out.write_bytes(b"" if failure == "empty" and out.name == "microphone.m4a" else b"audio")
+            with self.subTest(failure=failure), patch.object(engine, "ffmpeg", side_effect=convert):
+                with self.assertRaises(RuntimeError):
+                    engine.finalize_recording(self.root)
+                self.assertEqual(engine.load(meta)["source"], source.name)
+                self.assertEqual(engine.load(meta)["recordingTracks"], failure != "settings")
+                self.assertEqual(source.read_bytes(), b"changed" if failure == "source" else b"original")
+                self.assertFalse((self.root / "recording.mp3").exists())
+
+    def test_mic_failure_before_asr_keeps_previous_results(self):
+        directory = self.root
+        engine.atomic(directory / "meta.json", {"source": "recording.mp3", "recordingTracks": True})
+        for name in ("recording.mp3", "system.m4a", "transcript.json", "summary.json"):
+            (directory / name).write_bytes(b"original")
+        mic = directory / "microphone.m4a"
+        with patch.object(engine, "resolve_asr") as asr:
+            with self.assertRaisesRegex(RuntimeError, "проверить дорожки"):
+                engine.transcribe(directory, self.root, 0, False)
+            mic.write_bytes(b"damaged")
+            with patch.object(engine, "audio_wave", side_effect=[None, RuntimeError("bad track")]), \
+                    self.assertRaisesRegex(RuntimeError, "микрофона"):
+                engine.transcribe(directory, self.root, 0, False)
+            asr.assert_not_called()
+        for name in ("recording.mp3", "system.m4a", "transcript.json", "summary.json"):
+            self.assertEqual((directory / name).read_bytes(), b"original")
 
     def test_full_rate_intermediates_removed_when_finalize_is_cancelled_or_commit_fails(self):
         source = self.root / "recording.mov"
@@ -252,7 +435,7 @@ class EngineTests(unittest.TestCase):
             def convert(*arguments):
                 conversions.append(arguments)
                 Path(arguments[-1]).write_bytes(b"synthetic encoded audio")
-            with patch.object(engine, "audio_wave"), patch.object(engine, "ffmpeg", side_effect=convert):
+            with patch.object(engine, "ffmpeg", side_effect=convert):
                 engine.finalize_recording(self.root)
             mp3 = next(args for args in conversions if Path(args[-1]).name == "recording.mp3")
             self.assertEqual(mp3[mp3.index("-b:a") + 1], "128k")

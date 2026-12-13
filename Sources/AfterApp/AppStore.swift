@@ -435,6 +435,36 @@ final class AppStore: ObservableObject {
             return true
         } catch { self.error = error.localizedDescription; return false }
     }
+    func refreshCompletedJobs(_ change: MeetingJobChanges?) {
+        if let change, change.root != root.standardizedFileURL { return }
+        if let ids = change?.ids, refreshKnownMeetings(ids) {
+            if let id = selection, ids.contains(id) { refreshResults(id) }
+            return
+        }
+        reloadLibrary()
+        if let id = selection { refreshResults(id) }
+    }
+
+    private func refreshKnownMeetings(_ ids: Set<String>) -> Bool {
+        // Keep startup/interruption repair and insert/delete/reorder on the
+        // existing full path. Never apply just half of a failed batch.
+        var updates: [(Int, Meeting)] = []
+        for id in ids {
+            guard let index = meetings.firstIndex(where: { $0.id == id }),
+                  let fresh = try? RustBridge.shared.get().request(root: root, command: "meeting-metadata",
+                                                                  arguments: ["id": id], as: Meeting.self),
+                  fresh.id == id, fresh.createdAt == meetings[index].createdAt,
+                  !["processing", "recording"].contains(fresh.status) else { return false }
+            if meetings[index] != fresh { updates.append((index, fresh)) }
+        }
+        if !updates.isEmpty {
+            var next = meetings
+            for (index, meeting) in updates { next[index] = meeting }
+            meetings = next
+        }
+        return true
+    }
+
     func reloadLibrary() {
         struct Library: Decodable { var meetings: [Meeting] }
         do {

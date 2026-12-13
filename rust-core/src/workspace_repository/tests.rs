@@ -671,3 +671,42 @@ fn existing_sqlite_payload_migrates_legacy_note_folders_once_with_entity_events(
     assert_eq!(connection.query_row("SELECT COUNT(*) FROM workspace_entities WHERE kind='folder' AND deleted=0",[],|row|row.get::<_,i64>(0)).unwrap(),1);
     assert!(pending_events(root.path(),"folder-test",100).unwrap().iter().any(|event|event.kind=="workspace.folders-migrated"));
 }
+
+#[test]
+fn indexed_merge_preserves_matching_unknown_fields_after_reorder_and_deletion() {
+    let make = |i| json!({"id":format!("n-{i}"), "text":format!("text-{i}")});
+    let known = Value::Array((0..256).map(make).collect());
+    let mut raw = known.clone();
+    for (i, row) in raw.as_array_mut().unwrap().iter_mut().enumerate() {
+        row["future"] = json!({"origin":i});
+    }
+    let edited = Value::Array((1..=256).rev().map(make).collect());
+    let merged = preserve_unknown(&raw, &known, &edited);
+    assert_eq!(merged.as_array().unwrap().len(), 256);
+    assert!(merged[0].get("future").is_none());
+    for i in 1..256 {
+        assert_eq!(merged[i]["future"]["origin"], 256-i);
+    }
+    let raw = json!([{"id":"a","x":1},{"id":"a","x":2},{"noteID":"a","x":3},{"x":4}]);
+    let known = json!([{"id":"a"},{"id":"a"},{"noteID":"a"},{}]);
+    let edited = json!([{"noteID":"a"},{"id":"a"},{"meetingID":"a"},{"edited":true}]);
+    assert_eq!(preserve_unknown(&raw, &known, &edited),
+        json!([{"noteID":"a","x":3},{"id":"a","x":1},{"meetingID":"a"},{"edited":true,"x":4}]));
+}
+
+#[test]
+fn committed_stamp_never_imports_legacy_and_tracks_the_committed_version() {
+    let root = tempfile::tempdir().unwrap();
+    legacy(root.path(), &minimal());
+    assert_eq!(committed_stamp(root.path()).unwrap(), None);
+    assert!(!root.path().join(DATABASE).exists());
+    let old = snapshot(root.path()).unwrap();
+    assert_eq!(committed_stamp(root.path()).unwrap(), Some((old.revision, old.fingerprint)));
+    crate::notes::save_note(root.path(), note("n", "new")).unwrap();
+    let new = snapshot(root.path()).unwrap();
+    assert!(new.revision > old.revision);
+    assert_eq!(committed_stamp(root.path()).unwrap(), Some((new.revision, new.fingerprint)));
+    let db = connection(root.path());
+    db.execute("UPDATE workspace_state SET fingerprint='bad'", []).unwrap();
+    assert!(committed_stamp(root.path()).is_err());
+}

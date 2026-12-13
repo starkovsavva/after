@@ -347,35 +347,36 @@ fn preserve_unknown(raw: &Value, known: &Value, edited: &Value) -> Value {
             }
             Value::Object(result)
         }
-        (Value::Array(raw), Value::Array(known), Value::Array(edited)) => Value::Array(
-            edited
-                .iter()
-                .enumerate()
-                .map(|(index, new)| {
-                    let identity = entity_identity(new);
-                    let old_index = if let Some(identity) = identity {
-                        known
-                            .iter()
-                            .position(|value| entity_identity(value).as_ref() == Some(&identity))
-                    } else if raw == known {
-                        None
-                    } else {
-                        Some(index)
-                    };
-                    match old_index.and_then(|i| Some((raw.get(i)?, known.get(i)?))) {
-                        Some((old_raw, old_known)) => preserve_unknown(old_raw, old_known, new),
-                        None => new.clone(),
-                    }
-                })
-                .collect(),
-        ),
+        (Value::Array(raw), Value::Array(known), Value::Array(edited)) => {
+            // Keep the first match, just like position(). Borrow keys from the
+            // old snapshot and never copy unknown fields across identity types.
+            let mut first = std::collections::HashMap::new();
+            for (index, item) in known.iter().enumerate() {
+                if let Some(identity) = entity_identity(item) {
+                    first.entry(identity).or_insert(index);
+                }
+            }
+            let mut same = None;
+            let merged = edited.iter().enumerate().map(|(index, new)| {
+                let old_index = match entity_identity(new) {
+                    Some(identity) => first.get(&identity).copied(),
+                    None if *same.get_or_insert_with(|| raw == known) => None,
+                    None => Some(index),
+                };
+                match old_index.and_then(|i| raw.get(i).zip(known.get(i))) {
+                    Some((old_raw, old_known)) => preserve_unknown(old_raw, old_known, new),
+                    None => new.clone(),
+                }
+            }).collect();
+            Value::Array(merged)
+        }
         _ => edited.clone(),
     }
 }
-fn entity_identity(value: &Value) -> Option<(String, String)> {
+fn entity_identity(value: &Value) -> Option<(&'static str, &str)> {
     for key in ["id", "noteID", "meetingID", "operationID", "planID"] {
         if let Some(id) = value[key].as_str() {
-            return Some((key.into(), id.into()));
+            return Some((key, id));
         }
     }
     None
@@ -463,7 +464,8 @@ fn commit(
             "Библиотека изменилась. Повторите действие с актуальными данными."
         );
     }
-    let fingerprint = hash(&value)?;
+    let payload = serde_json::to_string(&value)?;
+    let fingerprint = format!("{:x}", Sha256::digest(payload.as_bytes()));
     if let Some(previous) = previous.filter(|snapshot| snapshot.fingerprint == fingerprint) {
         return Ok(previous.clone());
     }
@@ -477,7 +479,6 @@ fn commit(
         "Слишком большая ревизия библиотеки"
     );
     let timestamp = now();
-    let payload = serde_json::to_string(&value)?;
     match previous {
         Some(previous) => {
             ensure!(transaction.execute("UPDATE workspace_state SET revision=?1,fingerprint=?2,payload=?3,updated_at=?4 WHERE singleton=1 AND revision=?5 AND fingerprint=?6",
@@ -621,10 +622,7 @@ pub(crate) fn persist_locked(
     Ok(snapshot)
 }
 
-/// Read the last committed profile state without taking notes::lock. Policy
-/// checks also run inside workspace mutations; recursively acquiring flock
-/// would deadlock. This function never initializes, migrates, or writes SQLite.
-pub(crate) fn read_committed(root: &Path) -> Result<Value> {
+fn committed_connection(root: &Path) -> Result<Option<crate::platform_fs::GuardedConnection>> {
     ensure!(root.is_absolute(), "Нужен абсолютный путь библиотеки");
     let path = root.join(DATABASE);
     if ordinary(&path)? {
@@ -638,15 +636,40 @@ pub(crate) fn read_committed(root: &Path) -> Result<Value> {
         if version == WORKSPACE_VERSION && knowledge::has_extension(&connection)? {
             knowledge::assert_migration_ready(&connection, root)?;
         }
-        if let Some(snapshot) = read_snapshot(&connection)? {
-            return Ok(snapshot.value);
-        }
-        bail!("В базе отсутствует основное состояние библиотеки");
+        return Ok(Some(connection));
     }
     ensure!(
         !ordinary(&root.join("notes").join(MARKER))?,
         "База библиотеки отсутствует. Восстановите core.sqlite из резервной копии."
     );
+    Ok(None)
+}
+
+/// Cheap invalidation hint for derived indexes. Never proof of access or
+/// payload integrity. Legacy files have no committed stamp and cannot hit.
+pub(crate) fn committed_stamp(root: &Path) -> Result<Option<(u64, String)>> {
+    let Some(db) = committed_connection(root)? else { return Ok(None) };
+    let (revision, fingerprint): (i64, String) = db.query_row(
+        "SELECT revision, fingerprint FROM workspace_state WHERE singleton=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    ensure!(
+        revision > 0 && fingerprint.len() == 64 && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Некорректная база заметок"
+    );
+    Ok(Some((revision as u64, fingerprint)))
+}
+
+/// Read the last committed profile state without taking notes::lock. Policy
+/// checks also run inside workspace mutations; recursively acquiring flock
+/// would deadlock. This function never initializes, migrates, or writes SQLite.
+pub(crate) fn read_committed(root: &Path) -> Result<Value> {
+    if let Some(connection) = committed_connection(root)? {
+        return read_snapshot(&connection)?
+            .map(|snapshot| snapshot.value)
+            .context("В базе отсутствует основное состояние библиотеки");
+    }
     let legacy = root.join("notes/workspace.json");
     let value = match read_bytes(&legacy)? {
         Some(bytes) => serde_json::from_slice(&bytes).context("Не удалось прочитать библиотеку")?,

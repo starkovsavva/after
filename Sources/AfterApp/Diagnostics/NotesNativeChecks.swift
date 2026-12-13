@@ -209,13 +209,119 @@ enum NotesNativeChecks {
         print("PASS: rich note metadata/RTF roundtrip, recoverable Trash, search exclusion, restore and stale formatting safety")
         try NoteDraftPersistence.verifyImmediatePersistence(notes: notes)
         print("PASS: immediate quit flushes debounce, failed CAS retains both versions and the draft recovers as a copy")
+        try await verifyLibraryAutosave(parent: directory)
+        print("PASS: serial background autosave, intervening edits, quit, late callbacks, CAS and failed reload")
         try RichNoteNativeChecks.run()
         print("PASS: native formatting Undo/Redo preserves typed text, heading size and table RTF")
         try verifyFolderProfiles(app: app, meeting: meeting)
         try QuickCaptureController.verifyFolderScope(store: app)
         try await PlainNoteInputChecks.run(root: directory)
         try await NotesOriginNativeChecks.run(parentRoot: directory, app: app)
-        print("15 native notes checks passed")
+        print("16 native notes checks passed")
+    }
+
+    private static func verifyLibraryAutosave(parent: URL) async throws {
+        // A separate library allows a real notes-list failure without touching
+        // the host window's store, a user's library or another native check.
+        let root = parent.appendingPathComponent("autosave-" + UUID().uuidString)
+        let notes = NotesStore(root: root)
+        let document = LibraryNoteDocument.shared(notes: notes)
+        guard let original = notes.capture(text: "original"), let second = notes.capture(text: "second"),
+              document.select(original) else { throw AppError.message("Cannot prepare autosave fixture") }
+        func read(_ id: String) throws -> CapturedNote {
+            guard let note = try NotesStore.readWorkspace(root: root).notes.first(where: { $0.id == id })
+                else { throw AppError.message("Missing persisted autosave fixture") }
+            return note
+        }
+
+        // Return to the old baseline while the first write is queued. A dirty
+        // check against that old baseline alone would lose the user's undo.
+        let first = document.pauseWritesForCheck()
+        document.edit { $0.text = "intermediate" }
+        try await waitUntil { document.awaitingWriteForCheck }
+        document.edit { $0.text = original.text }
+        try await waitUntil { document.awaitingWriteForCheck }
+        try expect(document.dirty && document.draft?.text == original.text, "Undo disappeared during an in-flight save")
+        first.signal()
+        try await waitUntil { !document.dirty }
+        let reverted = try read(original.id)
+        try expect(reverted.text == original.text && reverted.revision == original.revision + 2 &&
+                   document.draft == reverted, "Undo did not use the revision of the first write")
+
+        // Do not yield MainActor between unblocking the writer and selecting
+        // another note. The callback must arrive after this synchronous drain.
+        let switchGate = document.pauseWritesForCheck()
+        let deliveries = document.deliveredForCheck
+        document.edit { $0.text = "switch in flight" }
+        try await waitUntil { document.awaitingWriteForCheck }
+        document.edit { $0.text = "last edit before switch"; $0.title = "title"; $0.tags = ["tag"] }
+        switchGate.signal()
+        document.nativeSelection.wrappedValue = second.id
+        document.edit { $0.text = "new document" }
+        try await waitUntil { document.deliveredForCheck > deliveries }
+        let switched = try read(original.id)
+        try expect(document.selectedID == second.id && document.draft?.text == "new document" &&
+                   switched.text == "last edit before switch" && switched.title == "title" &&
+                   switched.tags == ["tag"] && switched.revision == reverted.revision + 2,
+                   "A late save callback affected the new document or duplicated the old write")
+
+        let quitGate = document.pauseWritesForCheck()
+        document.edit { $0.text = "before quit" }
+        try await waitUntil { document.awaitingWriteForCheck }
+        document.edit { $0.text = "last edit before quit" }
+        quitGate.signal()
+        try expect(NoteDraftPersistence.flushAll(), "Quit failed to collect an in-flight write")
+        let beforeConflict = try read(second.id)
+        try expect(beforeConflict.text == "last edit before quit" && !document.dirty,
+                   "Quit acknowledged an older revision")
+
+        let conflictGate = document.pauseWritesForCheck()
+        document.edit { $0.text = "my draft" }
+        try await waitUntil { document.awaitingWriteForCheck }
+        var foreign = beforeConflict; foreign.text = "other window"
+        let external = try NotesStore.writeNote(foreign, root: root)
+        conflictGate.signal()
+        try await waitUntil { document.session?.conflicted == true }
+        try expect(!NoteDraftPersistence.flushAll() && document.draft?.text == "my draft" &&
+                   notes.notes.first(where: { $0.id == second.id }) == external,
+                   "Concurrent save overwrote local typing or the newer Rust revision")
+
+        // Rust refuses to fall back to the exported JSON after migration.
+        let database = root.appendingPathComponent("core.sqlite")
+        let parked = root.appendingPathComponent("parked.sqlite")
+        try FileManager.default.moveItem(at: database, to: parked)
+        document.reloadPersisted()
+        try FileManager.default.moveItem(at: parked, to: database)
+        try expect(!document.saveError.isEmpty && notes.error != nil && document.draft?.text == "my draft",
+                   "Failed reload discarded the draft or treated cached data as a fresh read")
+        document.reloadPersisted(expectedID: original.id)
+        try expect(document.draft?.text == "my draft", "An old confirmation reset a different document")
+        document.reloadPersisted(expectedID: second.id)
+        try expect(document.draft == external && document.saveError.isEmpty && document.clear(),
+                   "Explicit reload failed to recover the canonical revision")
+
+        // A successful write can also be stale by the time its UI callback
+        // runs. Simulate a refresh that sees our commit, then an external edit.
+        try expect(document.select(switched), "Cannot reopen saved note")
+        let late = document.pauseWritesForCheck()
+        document.edit { $0.text = "worker commit" }
+        try await waitUntil { document.awaitingWriteForCheck }
+        document.edit { $0.text = "still typing" }
+        late.signal()
+        document.waitForCommitBeforeCallbackForCheck()
+        try expect(notes.reload(), "Could not reload a committed revision")
+        var observed = try read(original.id)
+        document.receive(observed)
+        observed.text = "newer than callback"
+        guard let newest = notes.save(observed) else { throw AppError.message("Cannot prepare a newer revision") }
+        document.receive(newest)
+        try await waitUntil { document.session?.conflicted == true }
+        let persisted = try read(original.id)
+        try expect(document.draft?.text == "still typing" && !document.flush() &&
+                   notes.notes.first(where: { $0.id == original.id }) == newest && persisted == newest,
+                   "Late success rolled back another writer or lost subsequent typing")
+        document.reloadPersisted()
+        try expect(document.clear(), "Could not clear the recovered document")
     }
     /// The disclosure and existence checks use the object's profile, regardless
     /// of which unrelated folder is currently selected in the sidebar.

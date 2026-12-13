@@ -230,7 +230,13 @@ pub fn attachment_text(root:&Path,id:&str,revision:u64,attachment_id:&str,text:&
     regular(&attachment_file(root,attachment)?,MAX_ATTACHMENT)?; attachment.extracted_text=text.into();
     note.expansion=None; note.revision=bumped(note.revision)?; note.updated_at=now(); let result=note.clone(); persist(&dir,&data)?; Ok(result)
 }
-pub fn search(root:&Path,query:&str,scope:&str,meeting_id:Option<&str>) -> Result<Value> {
+pub(crate) fn search_document(note: &CapturedNote) -> String {
+    format!("{} {} {} {} {} {} {} {}", note.title, note.folder, note.tags.join(" "), note.text,
+        note.owner, note.due, note.source_url, note.attachments.iter()
+            .map(|a| format!("{} {}", a.name, a.extracted_text)).collect::<Vec<_>>().join(" "))
+}
+
+fn matched_notes(root:&Path,query:&str,scope:&str,meeting_id:Option<&str>) -> Result<Vec<CapturedNote>> {
     ensure!(["all","tasks"].contains(&scope),"Неизвестная область заметок");
     let data=list(root)?;
     let mut notes=Vec::new();
@@ -239,10 +245,13 @@ pub fn search(root:&Path,query:&str,scope:&str,meeting_id:Option<&str>) -> Resul
         if note.trashed_at.is_some() { continue; }
         if scope=="tasks" && note.kind!="task" { continue; }
         if meeting_id.is_some_and(|id|note.meeting_id.as_deref()!=Some(id)) { continue; }
-        let body=format!("{} {} {} {} {} {} {} {}",note.title,note.folder,note.tags.join(" "),note.text,note.owner,note.due,note.source_url,note.attachments.iter().map(|a|format!("{} {}",a.name,a.extracted_text)).collect::<Vec<_>>().join(" "));
-        if matcher.matches(&body) { notes.push(note); }
+        if matcher.matches(&search_document(&note)) { notes.push(note); }
     }
     notes.sort_by(|a,b|b.updated_at.total_cmp(&a.updated_at));
+    Ok(notes)
+}
+pub fn search(root:&Path,query:&str,scope:&str,meeting_id:Option<&str>) -> Result<Value> {
+    let notes = matched_notes(root, query, scope, meeting_id)?;
     Ok(json!({"notes":notes}))
 }
 pub fn dispatch(root:&Path,value:&Value) -> Result<Value> {
@@ -328,22 +337,34 @@ pub fn expansion_valid(root:&Path,id:&str) -> Result<bool> {
     let Ok((transcript,fingerprint))=transcript_snapshot(root,meeting_id) else { return Ok(false); };
     Ok(validate_expansion(expansion,&transcript,&fingerprint).is_ok())
 }
-/// Adapt manual notes to the existing search shape. Navigation validates note
-/// revision rather than a meeting fingerprint, including notes in the inbox.
-pub fn search_hits(root:&Path,query:&str) -> Result<Vec<Value>> {
-    let result=search(root,query,"all",None)?;
-    let meetings=crate::storage::list_meetings(root)?;
-    let mut hits=Vec::new();
-    for raw in result["notes"].as_array().context("Нет результатов заметок")? {
-        let note:CapturedNote=serde_json::from_value(raw.clone())?;
-        let title=if let Some(id)=note.meeting_id.as_deref() { meetings.iter().find(|m|m["id"].as_str()==Some(id)).and_then(|m|m["title"].as_str()).unwrap_or("Встреча недоступна") } else { "Входящие заметки" };
+/// Compatibility entry point for callers that request all matching manual rows.
+pub fn search_hits(root: &Path, query: &str) -> Result<Vec<Value>> {
+    let notes = matched_notes(root, query, "all", None)?;
+    render_search_hits(root, query, &notes.iter().collect::<Vec<_>>())
+}
+
+/// Read only selected meeting titles, with the same metadata rules as list_meetings.
+fn meeting_title(root: &Path, id: &str) -> Option<String> {
+    let meta = crate::storage::meeting_metadata(root, id).ok()?;
+    Some(meta["title"].as_str()?.to_owned())
+}
+
+/// Navigation validates the note revision, including notes in the inbox.
+pub(crate) fn render_search_hits(root: &Path, query: &str, notes: &[&CapturedNote]) -> Result<Vec<Value>> {
+    let mut titles = std::collections::HashMap::new();
+    let mut hits = Vec::with_capacity(notes.len());
+    for &note in notes {
+        let title = match note.meeting_id.as_deref() {
+            Some(id) => titles.entry(id).or_insert_with(|| meeting_title(root, id))
+                .as_deref().unwrap_or("Встреча недоступна"),
+            None => "Входящие заметки",
+        };
         let material_title = match note.title.trim() {
             "" => note.text.lines().map(str::trim).find(|line| !line.is_empty())
                 .map(|line| line.chars().take(240).collect::<String>()),
             explicit => Some(explicit.to_owned()),
         };
-        let content=format!("{} {} {} {} {} {} {} {}",note.title,note.folder,note.tags.join(" "),note.text,note.owner,note.due,note.source_url,note.attachments.iter().map(|a|format!("{} {}",a.name,a.extracted_text)).collect::<Vec<_>>().join(" "));
-        let snippet=crate::search::query_excerpt(&content,query)?;
+        let snippet=crate::search::query_excerpt(&search_document(note),query)?;
         hits.push(json!({"id":format!("manual:{}",note.id),"meetingID":note.meeting_id.clone().unwrap_or_default(),"meetingTitle":title,
             "materialTitle":material_title,"createdAt":note.created_at,"kind":"manual","noteKind":note.kind,"text":note.text,"snippet":snippet,"segmentIDs":[],"itemIndex":null,"cardID":null,
             "start":note.timestamp,"sourceFingerprint":format!("note:{}",note.revision),"noteID":note.id,"noteRevision":note.revision}));

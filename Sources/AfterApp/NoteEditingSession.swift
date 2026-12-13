@@ -11,6 +11,18 @@ struct NoteEditingSession {
     mutating func didPersist(_ note: CapturedNote) {
         draft = note; baseline = note; conflicted = false
     }
+    /// Rust owns revisions, attachments and normalized fields. Replay only the
+    /// changes typed *after* submission, including a return to the old text.
+    mutating func didPersist(_ note: CapturedNote, submitted: CapturedNote) {
+        let latest = draft
+        didPersist(note)
+        func keep<T: Equatable>(_ key: WritableKeyPath<CapturedNote, T>) {
+            if latest[keyPath: key] != submitted[keyPath: key] { draft[keyPath: key] = latest[keyPath: key] }
+        }
+        keep(\.text); keep(\.contentRTF); keep(\.title); keep(\.tags); keep(\.pinned)
+        keep(\.kind); keep(\.meetingID); keep(\.timestamp); keep(\.sourceURL)
+        keep(\.owner); keep(\.due); keep(\.completed); keep(\.folder); keep(\.folderID)
+    }
     mutating func receive(_ persisted: CapturedNote?) {
         guard let persisted, persisted.id == baseline.id else { conflicted = true; return }
         guard persisted.revision >= baseline.revision else { return }

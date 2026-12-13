@@ -80,9 +80,8 @@ struct MainView: View {
             guard let id = notification.object as? String, let meeting = store.meetings.first(where: { $0.id == id }) else { return }
             meetingFolderTarget = MeetingFolderTarget(meeting: meeting)
         }
-        .onReceive(NotificationCenter.default.publisher(for: .posleJobsChanged)) { _ in
-            store.reloadLibrary()
-            if let id = store.selection { store.refreshResults(id) }
+        .onReceive(NotificationCenter.default.publisher(for: .posleJobsChanged)) { note in
+            store.refreshCompletedJobs(note.object as? MeetingJobChanges)
         }
         .sheet(item: $guide.presentation, onDismiss: {
             guide.finishPresentation()

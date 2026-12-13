@@ -90,17 +90,31 @@ final class NotesStore: ObservableObject {
     }
     @discardableResult func reload() -> Bool {
         do {
-            workspace = try RustBridge.shared.get().request(root: root, command: "notes-list", as: NotesWorkspace.self)
+            workspace = try Self.readWorkspace(root: root)
             return true
         } catch {
             self.error = error.localizedDescription
             return false
         }
     }
+    nonisolated static func readWorkspace(root: URL) throws -> NotesWorkspace {
+        try RustBridge.shared.get().request(root: root, command: "notes-list", as: NotesWorkspace.self)
+    }
+    nonisolated static func writeNote(_ note: CapturedNote, root: URL) throws -> CapturedNote {
+        let input = try JSONSerialization.jsonObject(with: JSONEncoder().encode(note))
+        return try RustBridge.shared.get().request(root: root, command: "note-save",
+                                                   arguments: ["note": input], as: CapturedNote.self)
+    }
+    /// A refresh or a second window may have observed a newer revision or a
+    /// deletion while a library save was in flight. Never restore an old row.
+    func acceptLibraryRevision(_ saved: CapturedNote) -> CapturedNote? {
+        guard let index = workspace.notes.firstIndex(where: { $0.id == saved.id }) else { return nil }
+        if workspace.notes[index].revision < saved.revision { workspace.notes[index] = saved }
+        return workspace.notes[index]
+    }
     @discardableResult func save(_ note: CapturedNote) -> CapturedNote? {
         do {
-            let data = try RustBridge.shared.get().request(root: root, command: "note-save", arguments: ["note": try object(note)])
-            let saved = try JSONDecoder().decode(CapturedNote.self, from: data)
+            let saved = try Self.writeNote(note, root: root)
             accept(saved); return saved
         } catch { self.error = error.localizedDescription; return nil }
     }
@@ -312,7 +326,7 @@ final class NotesStore: ObservableObject {
     }
     private func accept(_ note: CapturedNote) {
         error = nil
-        workspace.notes.removeAll { $0.id == note.id }; workspace.notes.append(note)
+        if acceptLibraryRevision(note) == nil { workspace.notes.append(note) }
     }
     private func object<T: Encodable>(_ value: T) throws -> Any { try JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) }
 }

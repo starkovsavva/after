@@ -323,7 +323,13 @@ struct NoteEditorView: View {
                             Text(L("Можно сохранить свой текст и поля новой заметкой. Вложения останутся в исходной.")).font(AppTypography.caption).foregroundStyle(.secondary)
                             HStack {
                                 Button(L("Сохранить как новую заметку")) { saveAsNew() }.buttonStyle(AfterSoftButtonStyle(.primary)).tint(Ink.actionFill)
-                                if let persisted { Button(L("Открыть сохранённую версию")) { session.didPersist(persisted); notes.error = nil } }
+                                if persisted != nil {
+                                    Button(L("Открыть сохранённую версию")) {
+                                        guard notes.reload(), let saved = persisted else { return }
+                                        session.didPersist(saved)
+                                        notes.error = nil
+                                    }
+                                }
                             }
                         }.padding(14).background(Ink.warning.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
                     }

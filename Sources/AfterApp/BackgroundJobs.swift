@@ -389,6 +389,24 @@ actor JobCoordinator {
     #endif
 }
 
+/// Only job types with a single, explicit destination can use the narrow
+/// refresh path. Older broadcasts and mixed batches still reconcile the list.
+struct MeetingJobChanges {
+    let root: URL
+    let ids: Set<String>?
+
+    init(root: URL, configurations: [JobConfiguration]) {
+        self.root = root.standardizedFileURL
+        var changed = Set<String>()
+        for config in configurations {
+            guard ["transcribe", "diarize", "finalize", "summarize", "example"].contains(config.command),
+                  let id = config.meetingID, !id.isEmpty else { ids = nil; return }
+            changed.insert(id)
+        }
+        ids = changed.isEmpty ? nil : changed
+    }
+}
+
 @MainActor
 final class BackgroundJobsController: ObservableObject {
     @Published private(set) var jobs: [BackgroundJob] = [] { didSet { updateActivityLease() } }
@@ -426,9 +444,13 @@ final class BackgroundJobsController: ObservableObject {
         coordinator = JobCoordinator(root: root) { [weak self] values in
             Task { @MainActor in
                 guard let self else { return }
-                let completed = values.filter { next in !next.active && self.jobs.contains { $0.id == next.id && $0.active } }
+                let activeIDs = Set(self.jobs.lazy.filter(\.active).map(\.id))
+                let completed = values.filter { !$0.active && activeIDs.contains($0.id) }
                 self.jobs = values
-                if !completed.isEmpty { NotificationCenter.default.post(name: .posleJobsChanged, object: nil) }
+                if !completed.isEmpty {
+                    let change = MeetingJobChanges(root: root, configurations: completed.map(\.config))
+                    NotificationCenter.default.post(name: .posleJobsChanged, object: change)
+                }
             }
         } failed: { [weak self] message in
             Task { @MainActor in self?.error = message }

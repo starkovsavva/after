@@ -448,6 +448,40 @@ class MediaE2E:
                 "h264PacketsPreserved": True, "nativeWriterFixturePreserved": True,
                 "fullFrameSize": [320, 200], "expectedSeconds": expected["duration"], "videoTrackSeconds": video_seconds}
 
+    def second_track_retry(self):
+        """A longer second WAV exceeds a per-child limit. Both AAC streams are valid."""
+        import resource
+        meeting, original, meta = self.fixture("failed-second-stream", dual=True, microphone_delay=1.5)
+        source = meeting / "recording.mov"
+        metadata = meeting / "meta.json"
+        before = (digest(original), digest(metadata))
+
+        def limit_output():
+            cap = 350 * 1024
+            resource.setrlimit(resource.RLIMIT_FSIZE, (cap, cap))
+
+        self.calls += 1
+        result = subprocess.run([self.engine, "finalize", "--root", self.root, "--backend", self.backend,
+                                 "--meeting", meeting], capture_output=True, text=True, timeout=90,
+                                env=clean_environment(), preexec_fn=limit_output)
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        require(result.returncode != 0 and not any(e.get("event") == "done" for e in events),
+                "A failed microphone extraction was reported as success")
+        require("дорожку микрофона" in result.stdout + result.stderr, "Failure must identify the microphone track")
+        require(source.is_file() and (digest(source), digest(metadata)) == before,
+                "The failed attempt must preserve both source and metadata exactly")
+        require(not (meeting / "recording.mp3").exists() and not list(meeting.glob(".posle-finalize-*")),
+                "A partial conversion must never be published")
+        self.cli(meeting)
+        require(json.loads(metadata.read_text()) == dict(meta, source="recording.mp3"),
+                "Retry changed metadata or lost the dual-track flag")
+        playback = self.samples(meeting / "recording.mp3")
+        require(self.tone(playback, 440) > -35 and self.tone(playback, 880, start=2) > -35,
+                "Retry must include both system and microphone tones")
+        require(self.tone(self.samples(meeting / "microphone.m4a"), 880, start=2) > -35,
+                "Retry lost the isolated microphone stream")
+        return {"sourcePreserved": True, "metadataPreserved": True, "retryBothTracks": True}
+
     def cancelled(self):
         self.calls += 1
         meeting, external, meta = self.fixture("cancelled-finalization", video=True, dual=True)
@@ -542,6 +576,7 @@ def main():
                        "lightVideo": test.successful("light-video", video=True),
                        "dualVideo": test.successful("dual-video", video=True, dual=True),
                        "failurePreservesSource": test.failure(),
+                       "microphoneFailureAndRetry": test.second_track_retry(),
                        "cancelAndRetry": test.cancelled(),
                        "concurrentTitleEdit": test.concurrent_title_edit()}
             for quality in ("compact", "standard", "high"):

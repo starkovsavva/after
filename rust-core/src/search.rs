@@ -6,12 +6,14 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use rust_stemmers::{Algorithm, Stemmer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::hash::{BuildHasher, RandomState};
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
@@ -24,6 +26,7 @@ const MAX_ROWS_PER_MEETING: usize = 100_000;
 
 #[cfg(all(test, unix))]
 thread_local! {
+    static VISIBILITY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SYNC_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -388,6 +391,173 @@ struct SearchRequest {
     terms: Vec<String>,
 }
 
+impl SearchRequest {
+    fn manual_only(&self) -> bool {
+        matches!(self.scope.as_str(), "captured-notes" | "manual-tasks")
+    }
+    fn includes_manual(&self) -> bool {
+        self.manual_only() || matches!(self.scope.as_str(), "all" | "notes" | "library" | "knowledge")
+    }
+}
+
+/// A single bounded, in-memory prefilter. Only salted prefix hashes and row
+/// numbers survive a search, never source text, paths, titles, or permissions.
+/// The canonical matcher still checks every candidate, including collisions.
+struct NotePrefixes {
+    fingerprint: String,
+    salt: RandomState,
+    postings: HashMap<u64, Vec<usize>>,
+}
+static NOTE_PREFIXES: Mutex<Option<Arc<NotePrefixes>>> = Mutex::new(None);
+
+impl NotePrefixes {
+    fn key(&self, word: &str) -> Option<u64> {
+        let mut chars = word.chars();
+        Some(self.salt.hash_one((chars.next()?, chars.next()?, chars.next()?)))
+    }
+
+    fn for_snapshot(
+        fingerprint: &str, notes: &[crate::notes::CapturedNote], visible: &[usize], lexicon: &Lexicon,
+    ) -> Option<Arc<Self>> {
+        if visible.len() < 64 { return None; }
+        // A feature switch or folder filter can change visibility without
+        // editing any note. Never index a row outside the requested scope.
+        let mut digest = Sha256::new();
+        digest.update(fingerprint.as_bytes());
+        for &row in visible { digest.update(row.to_le_bytes()); }
+        let fingerprint = format!("{:x}", digest.finalize());
+        if let Some(index) = NOTE_PREFIXES.lock().ok()?.as_ref().filter(|v| v.fingerprint == fingerprint) {
+            return Some(Arc::clone(index));
+        }
+        let mut index = Self { fingerprint, salt: RandomState::new(), postings: HashMap::new() };
+        let mut slots = 250_000usize;
+        let mut bytes = 8 * 1024 * 1024usize;
+        for &row in visible {
+            let body = crate::notes::search_document(&notes[row]);
+            bytes = bytes.checked_sub(body.len())?;
+            for word in lexicon.tokens(&body) {
+                for key in [index.key(&word), index.key(&lexicon.stem(&word))].into_iter().flatten() {
+                    let rows = index.postings.entry(key).or_default();
+                    if rows.last() != Some(&row) {
+                        slots = slots.checked_sub(1)?;
+                        rows.push(row);
+                    }
+                }
+            }
+        }
+        let index = Arc::new(index);
+        *NOTE_PREFIXES.lock().ok()? = Some(Arc::clone(&index));
+        Some(index)
+    }
+
+    fn candidates(&self, terms: &[String]) -> Option<&[usize]> {
+        // Every term must match. The rarest prefix is sufficient to bound
+        // candidates; shorter terms use the canonical scan.
+        terms.iter().filter_map(|term| self.key(term))
+            .map(|key| self.postings.get(&key).map(Vec::as_slice).unwrap_or_default())
+            .min_by_key(|rows| rows.len())
+    }
+}
+
+/// Resolve membership from exactly one workspace. Caches are local to this
+/// batch and are checked against the live global settings and revision at exit.
+struct SearchProfiles {
+    resolver: crate::ai_config::FeatureResolver,
+    stamp: Option<(u64, String)>,
+    folders: HashMap<String, Option<String>>,
+    features: HashMap<Option<String>, crate::ai_config::AppFeatures>,
+    manual: bool,
+}
+
+impl SearchProfiles {
+    fn load(root: &Path, manual: bool, warnings: &mut Vec<String>) -> Result<Self> {
+        let snapshot = if manual {
+            match crate::workspace_repository::snapshot(root) {
+                Ok(snapshot) => Some(snapshot),
+                Err(_) => {
+                    warnings.push("Ручные заметки недоступны для поиска. Проверьте библиотеку заметок.".into());
+                    None
+                }
+            }
+        } else { None };
+        let manual = snapshot.is_some();
+        let (stamp, resolver) = if let Some(snapshot) = snapshot {
+            (Some((snapshot.revision, snapshot.fingerprint)),
+             crate::ai_config::FeatureResolver::with_workspace(root, serde_json::from_value(snapshot.value)?)?)
+        } else {
+            (crate::workspace_repository::committed_stamp(root)?, crate::ai_config::FeatureResolver::new(root)?)
+        };
+        let mut folders = HashMap::new();
+        for ctx in &resolver.workspace().contexts {
+            folders.entry(ctx.meeting_id.clone()).or_insert_with(|| ctx.folder_id.clone());
+        }
+        let mut features = HashMap::new();
+        for folder in std::iter::once(None).chain(resolver.workspace().folders.iter().map(|f| Some(f.id.clone()))) {
+            if let Ok(value) = resolver.features_for(&json!({"folderID":folder})) {
+                features.insert(folder, value);
+            }
+        }
+        Ok(Self { resolver, stamp, folders, features, manual })
+    }
+
+    fn check(&self, root: &Path) -> Result<()> {
+        let unchanged = crate::workspace_repository::committed_stamp(root)? == self.stamp
+            && self.resolver.global_is_current(root)?;
+        ensure!(unchanged, "Библиотека изменилась. Повторите поиск.");
+        if self.stamp.is_none() {
+            // An unmigrated library has no revision that could fence changes.
+            ensure!(serde_json::to_value(self.resolver.workspace())? ==
+                serde_json::to_value(crate::folders::workspace_snapshot(root)?)?,
+                "Библиотека изменилась. Повторите поиск.");
+        }
+        Ok(())
+    }
+
+    fn meeting_folder(&self, id: &str) -> &Option<String> {
+        self.folders.get(id).unwrap_or(&None)
+    }
+
+    fn manual_hits(&self, root: &Path, request: &SearchRequest, folder: Option<&str>) -> Result<(usize, Vec<Value>)> {
+        if !self.manual || !request.includes_manual() { return Ok((0, Vec::new())); }
+        let matcher = QueryMatcher::new(&request.query)?;
+        let notes = &self.resolver.workspace().notes;
+        let mut visible = Vec::new();
+        for (i, note) in notes.iter().enumerate() {
+            if note.trashed_at.is_some() { continue; }
+            // Same precedence as folder_id_for_note, including the base inbox.
+            let actual = if note.folder_id.is_some() { &note.folder_id }
+                else { note.meeting_id.as_deref().map(|id| self.meeting_folder(id)).unwrap_or(&None) };
+            if folder.is_some() && folder != actual.as_deref() { continue; }
+            let flags = self.features.get(actual);
+            let allowed = match request.scope.as_str() {
+                "knowledge" => note.kind == "note" && flags.is_some_and(|f| f.knowledge_base),
+                "captured-notes" => note.kind == "note",
+                "manual-tasks" => note.kind == "task" && flags.is_some_and(|f| f.tasks),
+                "library" => note.kind != "task",
+                _ => note.kind != "task" || flags.is_some_and(|f| f.tasks),
+            };
+            if allowed { visible.push(i); }
+        }
+        let index = self.stamp.as_ref()
+            .filter(|_| request.terms.iter().any(|term| term.chars().nth(2).is_some()))
+            .and_then(|(_, fingerprint)| NotePrefixes::for_snapshot(fingerprint, notes, &visible, &matcher.lexicon));
+        let rows = index.as_ref().and_then(|index| index.candidates(&request.terms)).unwrap_or(&visible);
+        let mut selected = rows.iter().map(|&i| &notes[i])
+            .filter(|note| matcher.matches(&crate::notes::search_document(note)))
+            .collect::<Vec<_>>();
+        selected.sort_by(|a, b| b.updated_at.total_cmp(&a.updated_at));
+        let total = selected.len();
+        selected.truncate(request.limit);
+        Ok((total, crate::notes::render_search_hits(root, &request.query, &selected)?))
+    }
+}
+
+fn result(mut hits: Vec<Value>, total: usize, warnings: Vec<String>) -> Value {
+    // Local ranks stay ordinal for reciprocal-rank fusion.
+    for (index, hit) in hits.iter_mut().enumerate() { hit["rank"] = json!(index + 1); }
+    json!({"total":total,"truncated":total>hits.len(),"hits":hits,"warnings":warnings})
+}
+
 fn empty_result() -> Value {
     json!({"hits":[],"total":0,"truncated":false,"warnings":[]})
 }
@@ -432,6 +602,18 @@ fn search_batch_scoped(
         return Ok(requests.iter().map(|_| empty_result()).collect());
     }
     private_directory(root)?;
+    let manual = include_manual_notes && requests.iter().any(|r| !r.expression.is_empty() && r.includes_manual());
+    if requests.iter().all(|r| r.expression.is_empty() || r.manual_only()) {
+        let mut warnings = Vec::new();
+        let profiles = SearchProfiles::load(root, manual, &mut warnings)?;
+        let results = requests.iter().map(|request| {
+            if request.expression.is_empty() { return Ok(empty_result()); }
+            let (total, hits) = profiles.manual_hits(root, request, folder_id)?;
+            Ok(result(hits, total, warnings.clone()))
+        }).collect::<Result<Vec<_>>>()?;
+        profiles.check(root)?;
+        return Ok(results);
+    }
     let cache = root.join("cache"); private_directory(&cache)?;
     let folder = cache.join("search"); private_directory(&folder)?;
     let lock = regular_private(&folder.join(".index.lock"))?;
@@ -445,50 +627,61 @@ fn search_batch_scoped(
     let (mut connection,rebuilt) = open_index(&database)?;
     let mut warnings = sync(&mut connection,root,&lexicon)?;
     if rebuilt { warnings.push("Повреждённый индекс поиска восстановлен по исходным заметкам и встречам.".into()); }
+    let profiles = SearchProfiles::load(root, manual, &mut warnings)?;
     let transaction = connection.transaction()?;
+    profile_visibility(&transaction, &profiles)?;
     let results = requests.iter().map(|request| {
         if request.expression.is_empty() { return Ok(empty_result()); }
-        query_index(&transaction, root, request, &lexicon, warnings.clone(), folder_id, include_manual_notes)
+        let (manual_count, mut hits) = profiles.manual_hits(root, request, folder_id)?;
+        let mut total = manual_count;
+        if !request.manual_only() {
+            let (count, meeting_hits) = query_index(&transaction, request, &lexicon, folder_id)?;
+            total += count;
+            hits.extend(meeting_hits);
+            hits.truncate(request.limit);
+        }
+        Ok(result(hits, total, warnings.clone()))
     }).collect::<Result<Vec<_>>>()?;
     transaction.commit()?;
+    profiles.check(root)?;
     Ok(results)
 }
 
-fn profile_visibility(connection:&Connection,root:&Path)->Result<crate::ai_config::FeatureResolver> {
-    let profiles=crate::ai_config::FeatureResolver::new(root)?;
-    let ids=connection.prepare("SELECT meeting_id FROM sources")?.query_map([],|row|row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    connection.execute_batch("CREATE TEMP TABLE IF NOT EXISTS profile_visibility(meeting_id TEXT PRIMARY KEY,cards INTEGER NOT NULL,semantic INTEGER NOT NULL,knowledge INTEGER NOT NULL,folder_id TEXT); DELETE FROM profile_visibility;")?;
-    for id in ids {
-        let features=profiles.features_for(&json!({"meetingID":id}))?;
-        let folder_id=profiles.folder_for(&json!({"meetingID":id}))?;
-        connection.execute("INSERT INTO profile_visibility(meeting_id,cards,semantic,knowledge,folder_id) VALUES(?1,?2,?3,?4,?5)",
-            params![id,features.cards,features.semantic_search,features.knowledge_base,folder_id])?;
+fn profile_visibility(connection: &Connection, profiles: &SearchProfiles) -> Result<()> {
+    #[cfg(all(test, unix))]
+    VISIBILITY_CALLS.with(|calls| calls.set(calls.get() + 1));
+    connection.execute_batch("CREATE TEMP TABLE profile_visibility(meeting_id TEXT PRIMARY KEY,cards INTEGER NOT NULL,semantic INTEGER NOT NULL,knowledge INTEGER NOT NULL,folder_id TEXT)")?;
+    let mut ids = connection.prepare("SELECT meeting_id FROM sources")?;
+    let mut insert = connection.prepare("INSERT INTO profile_visibility(meeting_id,cards,semantic,knowledge,folder_id) VALUES(?1,?2,?3,?4,?5)")?;
+    for id in ids.query_map([], |row| row.get::<_, String>(0))? {
+        let id = id?;
+        let folder_id = profiles.meeting_folder(&id);
+        let features = profiles.features.get(folder_id).context("Не удалось прочитать профиль папки встречи")?;
+        insert.execute(params![id, features.cards, features.semantic_search, features.knowledge_base, folder_id])?;
     }
-    Ok(profiles)
+    Ok(())
 }
-fn query_index(connection: &Connection, root: &Path, request: &SearchRequest, lexicon: &Lexicon,
-    mut warnings: Vec<String>, folder_id: Option<&str>, include_manual_notes: bool
-) -> Result<Value> {
-    let SearchRequest { query, scope, limit, expression, terms } = request;
+
+fn query_index(connection: &Connection, request: &SearchRequest, lexicon: &Lexicon,
+    folder_id: Option<&str>) -> Result<(usize, Vec<Value>)> {
+    let SearchRequest { scope, limit, expression, terms, .. } = request;
     let scope_filter = match scope.as_str() {
         "notes" => "d.kind IN ('overview','item')", "transcript" => "d.kind='transcript'",
         "cards" => "d.kind='card'", "meetings" => "d.kind='title'",
         "meeting-titles" => "d.kind='title' AND NOT EXISTS (SELECT 1 FROM sources s WHERE s.meeting_id=d.meeting_id AND s.library_kind='cards')",
-        "captured-notes" | "manual-tasks" => "0",
         "library" => "d.kind IN ('title','overview','item','transcript') AND NOT EXISTS (SELECT 1 FROM sources s WHERE s.meeting_id=d.meeting_id AND s.library_kind='cards')",
         "knowledge" => "d.kind IN ('title','overview','item','transcript') AND EXISTS (
             SELECT 1 FROM sources s JOIN profile_visibility p ON p.meeting_id=s.meeting_id
             WHERE s.meeting_id=d.meeting_id AND s.library_kind<>'cards' AND s.meeting_status IN ('ready','transcribed') AND p.knowledge=1)",
         _ => "1=1",
     };
-    let profiles=profile_visibility(connection,root)?;
     // Per-folder visibility is applied before COUNT/LIMIT; originals stay indexed.
     let filter = format!("({scope_filter}) AND (EXISTS (SELECT 1 FROM profile_visibility p WHERE p.meeting_id=d.meeting_id AND p.cards=1) OR (d.kind<>'card' AND NOT EXISTS (SELECT 1 FROM sources s WHERE s.meeting_id=d.meeting_id AND s.library_kind='cards')))");
     let filter=format!("({filter}) AND (?2 IS NULL OR EXISTS (SELECT 1 FROM profile_visibility p WHERE p.meeting_id=d.meeting_id AND p.folder_id=?2))");
     let count_sql = format!("SELECT COUNT(*) FROM documents_fts JOIN documents d ON d.rowid=documents_fts.rowid WHERE documents_fts MATCH ?1 AND {filter}");
-    let mut total: i64 = connection.query_row(&count_sql, params![expression,folder_id], |row|row.get(0))?;
+    let total: i64 = connection.query_row(&count_sql, params![expression,folder_id], |row|row.get(0))?;
     let sql = format!("SELECT d.key,d.meeting_id,d.title,d.created_at,d.kind,d.text,d.refs,d.start,d.item_index,d.card_id,d.fingerprint,d.excerpt_text FROM documents_fts JOIN documents d ON d.rowid=documents_fts.rowid WHERE documents_fts MATCH ?1 AND {filter} ORDER BY bm25(documents_fts,1.0,0.8) * CASE d.kind WHEN 'title' THEN 4.0 WHEN 'overview' THEN 2.8 WHEN 'item' THEN 2.4 WHEN 'card' THEN 1.2 ELSE 1.0 END ASC,d.created_at DESC,d.meeting_id ASC,d.key ASC LIMIT ?3");
-    let mut hits = connection.prepare(&sql)?.query_map(params![expression,folder_id,*limit as i64],|row| {
+    let hits = connection.prepare(&sql)?.query_map(params![expression,folder_id,*limit as i64],|row| {
         let content: String = row.get(5)?;
         let refs: String = row.get(6)?;
         Ok(json!({"id":row.get::<_,String>(0)?,"meetingID":row.get::<_,String>(1)?,"meetingTitle":row.get::<_,String>(2)?,
@@ -496,28 +689,7 @@ fn query_index(connection: &Connection, root: &Path, request: &SearchRequest, le
             "segmentIDs":serde_json::from_str::<Vec<u64>>(&refs).unwrap_or_default(),"start":row.get::<_,Option<f64>>(7)?,
             "itemIndex":row.get::<_,Option<i64>>(8)?,"cardID":row.get::<_,Option<String>>(9)?,"sourceFingerprint":row.get::<_,String>(10)?}))
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
-    if include_manual_notes && ["all","notes","library","knowledge","captured-notes","manual-tasks"].contains(&scope.as_str()) {
-        let manual = match crate::notes::search_hits(root,query) {
-            Ok(hits)=>hits.into_iter()
-                .filter(|hit| profiles.in_scope(hit,&json!({"folderID":folder_id})))
-                .filter(|hit| match scope.as_str() {
-                    "knowledge" => hit["noteKind"] == "note" && profiles.features_for(hit).is_ok_and(|features| features.knowledge_base),
-                    "captured-notes" => hit["noteKind"] == "note",
-                    "manual-tasks" => hit["noteKind"] == "task" && profiles.features_for(hit).is_ok_and(|f|f.tasks),
-                    _ => hit["noteKind"] != "task" || (scope != "library" && profiles.features_for(hit).is_ok_and(|f|f.tasks)),
-                })
-                .collect::<Vec<_>>(),
-            Err(_)=>{ warnings.push("Ручные заметки недоступны для поиска. Проверьте библиотеку заметок.".into()); vec![] }
-        };
-        total += manual.len() as i64;
-        // Keep BM25 order within meeting results; recent manual captures precede
-        // them, giving source notes a predictable place without inventing scores.
-        let mut combined=manual; combined.extend(hits); combined.truncate(*limit); hits=combined;
-    }
-    // The ordinal preserves the actual lexical result order for rank fusion;
-    // it is not a comparable raw score across different queries or scopes.
-    for (index, hit) in hits.iter_mut().enumerate() { hit["rank"] = json!(index + 1); }
-    Ok(json!({"total":total,"truncated":total as usize>hits.len(),"hits":hits,"warnings":warnings}))
+    Ok((total as usize, hits))
 }
 
 /// Bounded corpus projection for the disposable semantic index. It shares the
@@ -531,7 +703,8 @@ pub(crate) fn embedding_corpus(root: &Path) -> Result<Vec<Value>> {
     let database=folder.join("index.sqlite"); drop(regular_private(&database)?);
     for suffix in ["-journal","-wal","-shm"] { let p=folder.join(format!("index.sqlite{suffix}")); if fs::symlink_metadata(&p).is_ok() { drop(regular_private(&p)?); } }
     let (mut db,_)=open_index(&database)?; sync(&mut db,root,&Lexicon::new())?;
-    profile_visibility(&db,root)?;
+    let profiles = SearchProfiles::load(root, false, &mut Vec::new())?;
+    profile_visibility(&db, &profiles)?;
     let filter = "EXISTS (SELECT 1 FROM profile_visibility p WHERE p.meeting_id=documents.meeting_id AND p.semantic=1 AND (p.cards=1 OR (kind<>'card' AND NOT EXISTS (SELECT 1 FROM sources s WHERE s.meeting_id=documents.meeting_id AND s.library_kind='cards'))))";
     let sql = format!("SELECT key,meeting_id,title,kind,text,refs,item_index,card_id,fingerprint FROM documents WHERE {filter} ORDER BY created_at DESC,key LIMIT 10000");
     let mut statement=db.prepare(&sql)?;
@@ -539,7 +712,9 @@ pub(crate) fn embedding_corpus(root: &Path) -> Result<Vec<Value>> {
         let refs:String=r.get(5)?;
         Ok(json!({"id":r.get::<_,String>(0)?,"meetingID":r.get::<_,String>(1)?,"meetingTitle":r.get::<_,String>(2)?,"kind":r.get::<_,String>(3)?,"text":r.get::<_,String>(4)?,"segmentIDs":serde_json::from_str::<Vec<u64>>(&refs).unwrap_or_default(),"itemIndex":r.get::<_,Option<i64>>(6)?,"cardID":r.get::<_,Option<String>>(7)?,"sourceFingerprint":r.get::<_,String>(8)?}))
     })?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    let results = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    profiles.check(root)?;
+    Ok(results)
 }
 
 /// Revalidate a result before navigation without opening the derived index.
@@ -693,17 +868,24 @@ mod tests {
             "items":[{"text":"Check migration dependencies","segmentIDs":[7]}],
             "cards":[{"id":"c1","front":"Migration","back":"Перенос","context":"Migration plan","segmentIDs":[7]}]
         })).unwrap();
-        let requests: [(String, String, usize); 5] = [
+        crate::notes::dispatch(root.path(), &json!({"command":"note-save","note":{
+            "id":"a","createdAt":1,"updatedAt":1,"text":"migration plan","meetingID":"one"
+        }})).unwrap();
+        let requests: [(String, String, usize); 7] = [
             ("migration".into(), "all".into(), 3),
             ("migration".into(), "transcript".into(), 10),
             ("migration".into(), "cards".into(), 10),
             ("migration".into(), "notes".into(), 10),
+            ("migration".into(), "captured-notes".into(), 10),
+            ("migration".into(), "manual-tasks".into(), 10),
             ("!!!".into(), "all".into(), 10),
         ];
         let singles: Vec<_> = requests.iter().map(|(query, scope, limit)| search(root.path(), query, scope, *limit).unwrap()).collect();
         let before = SYNC_CALLS.with(std::cell::Cell::get);
+        let visibility_before = VISIBILITY_CALLS.with(std::cell::Cell::get);
         let batch = search_batch(root.path(), &requests).unwrap();
         assert_eq!(SYNC_CALLS.with(std::cell::Cell::get) - before, 1);
+        assert_eq!(VISIBILITY_CALLS.with(std::cell::Cell::get) - visibility_before, 1);
         assert_eq!(batch, singles, "batching preserves IDs, fingerprints, BM25 order, scopes and limits");
         for result in &batch {
             for (index, hit) in result["hits"].as_array().unwrap().iter().enumerate() {
@@ -711,6 +893,81 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn manual_only_batch_skips_meeting_index_and_reads_linked_titles_live() {
+        let temp = enabled_root();
+        let root = temp.path();
+        let dir = meeting(root, "linked", "Before");
+        for kind in ["note", "task"] {
+            crate::notes::dispatch(root, &json!({"command":"note-save","note":{
+                "id":kind,"createdAt":123.0,"updatedAt":123.0,"kind":kind,
+                "meetingID":if kind == "note" { Some("linked") } else { None },
+                "text":"First release"
+            }})).unwrap();
+        }
+        let requests = [("release".into(), "captured-notes".into(), 1),
+                        ("release".into(), "manual-tasks".into(), 1)];
+        let before = SYNC_CALLS.with(std::cell::Cell::get);
+        let visibility_before = VISIBILITY_CALLS.with(std::cell::Cell::get);
+        let found = search_batch(root, &requests).unwrap();
+        assert_eq!(found[0]["total"], 1);
+        assert_eq!(found[0]["hits"][0]["meetingTitle"], "Before");
+        assert_eq!(found[1]["total"], 1);
+        assert_eq!(found[1]["hits"][0]["meetingTitle"], "Входящие заметки");
+        meeting(root, "linked", "After");
+        assert_eq!(search_batch(root, &requests).unwrap()[0]["hits"][0]["meetingTitle"], "After");
+        fs::remove_file(dir.join("meta.json")).unwrap();
+        assert_eq!(search_batch(root, &requests).unwrap()[0]["hits"][0]["meetingTitle"], "Встреча недоступна");
+        assert_eq!(SYNC_CALLS.with(std::cell::Cell::get), before);
+        assert_eq!(VISIBILITY_CALLS.with(std::cell::Cell::get), visibility_before);
+        assert!(!root.join("cache/search").exists());
+    }
+
+    #[test]
+    fn manual_search_rejects_profile_and_workspace_changes_during_a_batch() {
+        let temp = enabled_root();
+        let root = temp.path();
+        let profiles = SearchProfiles::load(root, true, &mut Vec::new()).unwrap();
+        profiles.check(root).unwrap();
+        atomic_json(&root.join("settings.json"), &json!({"features":{"tasks":false}})).unwrap();
+        assert!(profiles.check(root).is_err());
+        let profiles = SearchProfiles::load(root, true, &mut Vec::new()).unwrap();
+        crate::notes::dispatch(root, &json!({"command":"note-save","note":{
+            "id":"a","createdAt":1,"updatedAt":1,"text":"First release"
+        }})).unwrap();
+        assert!(profiles.check(root).is_err());
+    }
+
+    #[test]
+    fn note_prefix_filter_preserves_stems_unicode_short_terms_and_ocr() {
+        let mut notes: Vec<crate::notes::CapturedNote> = (0..70).map(|id|
+            serde_json::from_value(json!({"id":format!("n-{id}"),"createdAt":0.0,
+                "updatedAt":1.0,"text":"архив"})).unwrap()
+        ).collect();
+        notes[5].text = "Running migrations".into();
+        notes[5].tags.push("Résumé".into());
+        notes[5].attachments.push(crate::notes::NoteAttachment {
+            id:"a".into(), name:"scan.png".into(), relative_path:"scan.png".into(),
+            content_type:"image/png".into(), extracted_text:"Отчёты и бюджеты ２０２６".into(),
+        });
+        let lexicon = Lexicon::new();
+        let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&notes).unwrap()));
+        let visible = (0..notes.len()).collect::<Vec<_>>();
+        let index = NotePrefixes::for_snapshot(&fingerprint, &notes, &visible, &lexicon).unwrap();
+        for query in ["migrating", "бюджет отчет", "run resume", "2026 scan", "и", "ми", "missing"] {
+            let matcher = QueryMatcher::new(query).unwrap();
+            let rows = index.candidates(&matcher.terms);
+            let matched = |prefilter: bool| notes.iter().enumerate()
+                .filter(|(i, n)| (!prefilter || rows.is_none_or(|r| r.contains(i)))
+                    && matcher.matches(&crate::notes::search_document(n)))
+                .map(|(i, _)| i).collect::<Vec<_>>();
+            assert_eq!(matched(true), matched(false), "{query}");
+        }
+        assert_eq!(index.candidates(&["отчет".into()]).unwrap(), &[5]);
+        let restricted = NotePrefixes::for_snapshot(&fingerprint, &notes, &visible[6..], &lexicon).unwrap();
+        assert!(restricted.candidates(&["отчет".into()]).unwrap().is_empty());
+    }
+
     #[test]
     fn batch_synchronizes_source_changes_between_calls() {
         let root = enabled_root();

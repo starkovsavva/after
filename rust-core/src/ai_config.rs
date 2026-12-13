@@ -32,8 +32,17 @@ pub(crate) struct FeatureResolver {
 }
 impl FeatureResolver {
     pub(crate) fn new(root: &Path) -> Result<Self> {
-        Ok(Self { global: if root.join("settings.json").exists() { crate::storage::regular_json(&root.join("settings.json"))? } else { json!({}) },
-            workspace:crate::folders::workspace_snapshot(root)? })
+        Self::with_workspace(root, crate::folders::workspace_snapshot(root)?)
+    }
+    fn read_global(root: &Path) -> Result<Value> {
+        let path = root.join("settings.json");
+        if path.exists() { crate::storage::regular_json(&path) } else { Ok(json!({})) }
+    }
+    pub(crate) fn with_workspace(root: &Path, workspace: crate::notes::NotesWorkspace) -> Result<Self> {
+        Ok(Self { global: Self::read_global(root)?, workspace })
+    }
+    pub(crate) fn global_is_current(&self, root: &Path) -> Result<bool> {
+        Ok(Self::read_global(root)? == self.global)
     }
     pub(crate) fn workspace(&self) -> &crate::notes::NotesWorkspace {
         &self.workspace

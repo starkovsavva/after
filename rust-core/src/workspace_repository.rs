@@ -11,7 +11,7 @@ use std::path::Path;
 
 pub use crate::domain::workspace::{WorkspaceEvent, WorkspaceSnapshot};
 pub(crate) use crate::infrastructure::workspace_repository::{
-    operation_receipt_locked, read_committed,
+    committed_stamp, operation_receipt_locked, read_committed,
 };
 
 fn coordinator(

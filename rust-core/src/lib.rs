@@ -131,6 +131,7 @@ pub fn request(value: &Value) -> Result<Value> {
         "meeting-content-snapshot" | "transcript-segment-save" | "summary-item-save" => corrections::dispatch(&root, value),
         "source-snapshot" => source_snapshot::snapshot(&root, value),
         "list" => Ok(json!({"meetings": storage::list_meetings(&root)?})),
+        "meeting-metadata" => storage::meeting_metadata(&root, value["id"].as_str().context("Нет ID встречи")?),
         "kb-rebuild-generate" => knowledge_rebuild_ai::generate(&root,value),
         "kb-graph-ai-generate" => knowledge_graph_ai::generate(&root,value),
         command if command.starts_with("kb-") => workspace_repository::knowledge_dispatch(&root,value),

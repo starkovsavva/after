@@ -259,7 +259,8 @@ def ffmpeg(*arguments):
 
 def audio_wave(source: Path, target: Path, track: int = 0, sample_rate: int = 16000, channels: int | None = 1):
     channel_options = ("-ac", channels) if channels is not None else ()
-    ffmpeg("-copyts", "-start_at_zero", "-i", source, "-map", f"0:a:{track}", "-vn",
+    ffmpeg("-xerror", "-abort_on", "empty_output_stream",
+           "-copyts", "-start_at_zero", "-i", source, "-map", f"0:a:{track}", "-vn",
            "-af", "aresample=async=1:first_pts=0", *channel_options,
            "-ar", sample_rate, "-c:a", "pcm_s16le", target)
 
@@ -282,13 +283,54 @@ def prepare_playback(source: Path, directory: Path):
             os.replace(output, directory / "playback.mp3")
 
 
+_INVALID_TRACKS = "Не удалось проверить дорожки записи. Исходная запись сохранена. Повторите обработку."
+_MIC_FAILURE = "Не удалось прочитать дорожку микрофона. Исходная запись сохранена. Повторите обработку."
+
+
+def _media_stamp(path: Path):
+    try:
+        info = path.lstat()
+    except OSError as error:
+        raise RuntimeError(_INVALID_TRACKS) from error
+    if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+        raise RuntimeError(_INVALID_TRACKS)
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _verify_outputs(temporary: Path, outputs: list[str]):
+    # Decode each required audio stream. Check the MP4 contains video packets
+    # without performing a second full video decode.
+    arguments = ["-xerror", "-abort_on", "empty_output_stream"]
+    for name in outputs:
+        _media_stamp(temporary / name)
+        arguments.extend(["-i", temporary / name])
+    for index, name in enumerate(outputs):
+        arguments.extend(["-map", f"{index}:a:0"])
+        if name == "video.mp4":
+            arguments.extend(["-map", f"{index}:v:0", "-c:v", "copy"])
+    try:
+        ffmpeg(*arguments, "-f", "null", temporary / "check.null")
+    except RuntimeError as error:
+        raise RuntimeError(_INVALID_TRACKS) from error
+    for name in outputs:
+        with (temporary / name).open("rb") as stream:
+            os.fsync(stream.fileno())
+
+
 def finalize_recording(directory: Path):
-    meta = load(directory / "meta.json")
-    source = directory / meta["source"]
-    if source.name == "recording.mp3" or not source.name.startswith("recording."):
+    meta_path = directory / "meta.json"
+    meta = json.loads(_regular_bytes(meta_path))
+    name = meta["source"]
+    if not isinstance(name, str) or not name or Path(name).name != name or name == "..":
+        raise RuntimeError("Недопустимый путь записи встречи.")
+    if name == "recording.mp3" or not name.startswith("recording."):
         return
+    source = directory / name
+    stamp = _media_stamp(source)
+    dual, video = meta.get("recordingTracks", False), meta.get("hasVideo", False)
+    if not isinstance(dual, bool) or not isinstance(video, bool):
+        raise RuntimeError(_INVALID_TRACKS)
     progress("Сохраняю встречу в MP3…")
-    output = directory / "recording.mp3"
     # Capture settings belong to this recording, even if preferences changed
     # while it was being saved. Old recordings retain their original defaults.
     quality = meta.get("recordingAudioQuality")
@@ -296,42 +338,57 @@ def finalize_recording(directory: Path):
         quality = None
     bitrate = {"compact": "64k", "standard": "128k", "high": "192k"}.get(quality, "128k")
     isolated_bitrate = bitrate if quality in ("compact", "standard", "high") else "96k"
-    dual = meta.get("recordingTracks", False)
     with tempfile.TemporaryDirectory(prefix=".posle-finalize-", dir=directory) as temporary:
         temporary = Path(temporary)
+        outputs = ["recording.mp3", "audio.wav"]
         system_wave = temporary / "system-full.wav"
         mic_wave = temporary / "microphone-full.wav"
         # Full-rate tracks share the capture container's zero origin. The 16 kHz
         # ASR copies must never become the source of the saved listening audio.
         audio_wave(source, system_wave, sample_rate=48000, channels=None)
-        audio_wave(system_wave, directory / "audio.wav")
+        audio_wave(system_wave, temporary / "audio.wav")
+        playback_wave = system_wave
         if dual:
             try:
                 audio_wave(source, mic_wave, 1, sample_rate=48000, channels=None)
-            except RuntimeError:
-                dual = False
-        playback_wave = system_wave
-        if dual:
-            audio_wave(mic_wave, directory / "microphone.wav")
-            ffmpeg("-i", system_wave, "-c:a", "aac", "-b:a", isolated_bitrate, directory / "system.m4a")
-            ffmpeg("-i", mic_wave, "-c:a", "aac", "-b:a", isolated_bitrate, directory / "microphone.m4a")
+            except RuntimeError as error:
+                raise RuntimeError(_MIC_FAILURE) from error
+            outputs.extend(["microphone.wav", "system.m4a", "microphone.m4a"])
+            audio_wave(mic_wave, temporary / "microphone.wav")
+            ffmpeg("-i", system_wave, "-c:a", "aac", "-b:a", isolated_bitrate, temporary / "system.m4a")
+            ffmpeg("-i", mic_wave, "-c:a", "aac", "-b:a", isolated_bitrate, temporary / "microphone.m4a")
             playback_wave = temporary / "mix-full.wav"
             ffmpeg("-i", system_wave, "-i", mic_wave, "-filter_complex",
                    "[0:a][1:a]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95:latency=1[a]",
                    "-map", "[a]", "-ar", 48000, "-c:a", "pcm_s16le", playback_wave)
-        ffmpeg("-i", playback_wave, "-c:a", "libmp3lame", "-b:a", bitrate, output)
-        if meta.get("hasVideo", False):
+        ffmpeg("-i", playback_wave, "-c:a", "libmp3lame", "-b:a", bitrate, temporary / "recording.mp3")
+        if video:
+            outputs.append("video.mp4")
             progress("Сохраняю видео MP4…")
             # Resolution, frame rate, aspect ratio and H264 packets are already
             # chosen by the recorder. Save those packets without another encode.
             ffmpeg("-i", source, "-i", playback_wave, "-map", "0:v:0", "-map", "1:a:0",
-                   "-c:v", "copy", "-c:a", "aac", "-b:a", bitrate, "-movflags", "+faststart", directory / "video.mp4")
-        meta["source"] = "recording.mp3"
-        meta["recordingTracks"] = dual
-        with publication():
-            atomic(directory / "meta.json", meta)
-            # Both final outputs are saved; the temporary capture container can be removed.
-            source.unlink(missing_ok=True)
+                   "-c:v", "copy", "-c:a", "aac", "-b:a", bitrate, "-movflags", "+faststart", temporary / "video.mp4")
+        _verify_outputs(temporary, outputs)
+        with _meeting_result_lock(directory), publication():
+            current = json.loads(_regular_bytes(meta_path))
+            keys = ("id", "source", "recordingTracks", "hasVideo", "recordingAudioQuality")
+            if any(current.get(key) != meta.get(key) or type(current.get(key)) is not type(meta.get(key))
+                   for key in keys):
+                raise RuntimeError("Настройки записи изменились. Повторите обработку.")
+            if _media_stamp(source) != stamp:
+                raise RuntimeError("Исходная запись изменилась. Повторите обработку.")
+            # The source remains authoritative until the metadata switch. Any
+            # partial set of derived files can be regenerated on a retry.
+            for output in outputs:
+                os.replace(temporary / output, directory / output)
+            current.update(source="recording.mp3", recordingTracks=dual)
+            atomic(meta_path, current)
+            try:
+                if _media_stamp(source) == stamp:
+                    source.unlink()
+            except (OSError, RuntimeError):
+                pass  # A redundant source is safer than retrying a committed job.
 
 
 def read_pcm_frames(source, count):
@@ -490,7 +547,9 @@ def _regular_bytes(path: Path):
 def rediarize(directory: Path, root: Path, count: int):
     """Correct identities without ASR; preserve every evidence ID, time and word."""
     transcript_path, meta_path = directory / "transcript.json", directory / "meta.json"
-    original_bytes = _regular_bytes(transcript_path)
+    with _meeting_result_lock(directory):
+        _recover_transcription(directory)
+        original_bytes = _regular_bytes(transcript_path)
     original = json.loads(original_bytes)
     segments = original.get("segments")
     if not isinstance(segments, list) or not segments:
@@ -533,12 +592,8 @@ def rediarize(directory: Path, root: Path, count: int):
     updated["warnings"].append(DIARIZATION_WARNING + "текст, время и ссылки сохранены. Длинная реплика может содержать несколько голосов; для новых границ реплик создайте транскрипцию заново.")
     if count > 0 and diagnostics["detectedCount"] > count:
         raise RuntimeError("Не удалось соблюсти указанное число участников. Предыдущая транскрипция сохранена.")
-    lock_path = directory / ".posle-storage.lock"
-    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(descriptor, "r+b") as lock:
-        # Matches Rust File::lock(), so speaker renames and metadata edits do not
-        # race this read-modify-write transaction in a second app window.
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with _meeting_result_lock(directory):
+        _recover_transcription(directory)
         if _regular_bytes(transcript_path) != original_bytes:
             raise RuntimeError("Транскрипция изменилась во время обработки. Повторите разделение собеседников.")
         current_meta = json.loads(_regular_bytes(meta_path))
@@ -823,43 +878,104 @@ def _transcription_result_snapshot(directory: Path):
                  for path in (directory / "transcript.json", directory / "summary.json"))
 
 
-def _publish_transcription(directory: Path, transcript: dict[str, object]) -> str | None:
-    """Publish under the meeting lock and the non-cancellable checkpoint.
+_PENDING = ".posle-transcription-pending.json"
+_BACKUP = ".posle-retired-summary-v1"
+_RECOVERY_ERROR = "Не удалось восстановить конспект после прерванной записи. Сохранённые файлы оставлены без изменений."
 
-    Retire the summary first: failure to remove it must never leave old evidence
-    IDs beside a new transcript. Rename preserves its exact bytes for rollback
-    without needing a second write when the transcript commit fails. This is
-    exception recovery, not a durable transaction across SIGKILL or power loss.
-    """
-    summary = directory / "summary.json"
-    retired = None
-    if summary.exists():
-        descriptor, name = tempfile.mkstemp(prefix=".posle-retired-summary-", dir=directory)
-        os.close(descriptor)
-        retired = Path(name)
-        try:
-            os.replace(summary, retired)
-        except BaseException:
-            retired.unlink(missing_ok=True)  # Only the empty reservation exists.
-            raise
+
+def _result_fingerprint(path: Path) -> tuple[str | None, int | None]:
     try:
-        if retired is not None:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None, None
+    digest = hashlib.sha256()
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RuntimeError(_RECOVERY_ERROR)
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest(), info.st_ino
+
+
+def _is_digest(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _recover_transcription(directory: Path):
+    """Reconcile the two result files under the meeting lock, without running ASR."""
+    pending = directory / _PENDING
+    retired = directory / _BACKUP
+    summary = directory / "summary.json"
+    if not pending.exists() and not pending.is_symlink():
+        if retired.exists() or retired.is_symlink():
+            raise RuntimeError(_RECOVERY_ERROR)
+        return
+    info = pending.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 1024:
+        raise RuntimeError(_RECOVERY_ERROR)
+    try:
+        journal = json.loads(_regular_bytes(pending))
+    except ValueError as exc:
+        raise RuntimeError(_RECOVERY_ERROR) from exc
+    if (not isinstance(journal, dict) or set(journal) != {"version", "before", "inode", "after", "summary"}
+            or type(journal["version"]) is not int or journal["version"] != 1
+            or not _is_digest(journal["after"]) or not _is_digest(journal["summary"])
+            or not ((journal["before"] is None and journal["inode"] is None)
+                    or (_is_digest(journal["before"]) and type(journal["inode"]) is int))):
+        raise RuntimeError(_RECOVERY_ERROR)
+    # The journal supplies only fingerprints. Never follow a saved file path.
+    backup, _ = _result_fingerprint(retired)
+    if backup is not None:
+        if backup != journal["summary"]:
+            raise RuntimeError(_RECOVERY_ERROR)
+        # An atomic rename changes the inode even if a rerun produced identical text.
+        current, inode = _result_fingerprint(directory / "transcript.json")
+        if (current, inode) == (journal["before"], journal["inode"]) and _result_fingerprint(summary)[0] is None:
+            os.replace(retired, summary)
+        elif current == journal["after"] and inode != journal["inode"]:
+            retired.unlink()
+        else:
+            # An intervening edit is not evidence that the worker committed.
+            raise RuntimeError(_RECOVERY_ERROR)
+    pending.unlink()
+
+
+def _publish_transcription(directory: Path, transcript: dict[str, object]) -> str | None:
+    """Under the meeting lock, retire the old summary before replacing its source."""
+    _recover_transcription(directory)
+    pending = directory / _PENDING
+    summary = directory / "summary.json"
+    retired = directory / _BACKUP
+    target = directory / "transcript.json"
+    summary_hash, _ = _result_fingerprint(summary)
+    if summary_hash is not None:
+        # Match atomic()'s byte encoding. The transcript schema remains unchanged.
+        encoded = json.dumps(transcript, ensure_ascii=False, allow_nan=False, indent=2).encode()
+        before, inode = _result_fingerprint(target)
+        atomic(pending, {"version": 1, "before": before, "inode": inode,
+                         "after": hashlib.sha256(encoded).hexdigest(), "summary": summary_hash})
+        del encoded
+    try:
+        if summary_hash is not None:
+            os.replace(summary, retired)
             descriptor = os.open(retired, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(descriptor, "rb") as snapshot:
                 info = os.fstat(snapshot.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     raise RuntimeError("Данные встречи должны храниться в обычных файлах.")
                 os.fchmod(snapshot.fileno(), 0o600)
-        atomic(directory / "transcript.json", transcript)
+        atomic(target, transcript)
     except BaseException:
-        if retired is not None:
-            # If restoration itself fails, leave the private snapshot in place.
-            # Never let a temporary-directory cleanup delete the only copy.
-            os.replace(retired, summary)
+        if summary_hash is not None:
+            # The rename may already have succeeded. Check the actual files
+            # before restoring anything, just as on the next worker launch.
+            _recover_transcription(directory)
         raise
-    if retired is not None:
+    if summary_hash is not None:
         try:
             retired.unlink()
+            pending.unlink()
         except OSError:
             # The new transcript is already committed and no stale summary is
             # visible. Report completion with a cleanup notice, not a failed job
@@ -870,13 +986,19 @@ def _publish_transcription(directory: Path, transcript: dict[str, object]) -> st
 
 def transcribe(directory: Path, root: Path, count: int, use_diarization: bool):
     with _meeting_result_lock(directory):
+        _recover_transcription(directory)
         baseline = _transcription_result_snapshot(directory)
     finalize_recording(directory)
     meta = load(directory / "meta.json")
     source = directory / meta["source"]
     wav = directory / "audio.wav"
     progress("Подготавливаю звуковую дорожку…", 0.02)
-    multitrack = meta.get("recordingTracks", False) and (directory / "system.m4a").exists()
+    multitrack = meta.get("recordingTracks", False)
+    if not isinstance(multitrack, bool):
+        raise RuntimeError(_INVALID_TRACKS)
+    if multitrack:
+        for name in ("system.m4a", "microphone.m4a"):
+            _media_stamp(directory / name)
     audio_wave(directory / "system.m4a" if multitrack else source, wav)
     tracks = [wav]
     if multitrack:
@@ -884,8 +1006,8 @@ def transcribe(directory: Path, root: Path, count: int, use_diarization: bool):
         try:
             audio_wave(directory / "microphone.m4a", mic)
             tracks.append(mic)
-        except RuntimeError:
-            multitrack = False
+        except RuntimeError as error:
+            raise RuntimeError(_MIC_FAILURE) from error
     if source.name != "recording.mp3":
         prepare_playback(source, directory)
     duration = 0.0
@@ -987,6 +1109,7 @@ def transcribe(directory: Path, root: Path, count: int, use_diarization: bool):
     # Match Rust's meeting lock so a concurrently generated summary either
     # observes this transcript or is invalidated by this replacement.
     with _meeting_result_lock(directory):
+        _recover_transcription(directory)
         if _transcription_result_snapshot(directory) != baseline:
             raise RuntimeError("Транскрипция или конспект изменились во время распознавания. Ваши правки сохранены; запустите распознавание заново.")
         with publication():

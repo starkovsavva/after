@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 import imageio_ffmpeg
 import numpy as np
@@ -123,6 +124,32 @@ class MediaCheck:
         require(result["mp3"]["seconds"] > 2.8 and result["mp3"]["440dB"] > -40, "Microphone-only MP3 failed")
         return result
 
+    def check_second_track_retry(self):
+        directory = self.make("second-track-retry", 2, 3)
+        source = directory / "recording.mov"
+        metadata = directory / "meta.json"
+        original = source.read_bytes(), metadata.read_bytes()
+        convert = self.engine.ffmpeg
+
+        def fail_mic(*args):
+            if "0:a:1" in args:
+                raise RuntimeError("synthetic microphone extraction failure")
+            convert(*args)
+
+        with patch.object(self.engine, "ffmpeg", fail_mic):
+            try:
+                self.engine.finalize_recording(directory)
+            except RuntimeError as error:
+                require("микрофона" in str(error), "Unexpected failure during microphone extraction")
+            else:
+                raise AssertionError("Finalization ignored the microphone failure")
+        require((source.read_bytes(), metadata.read_bytes()) == original, "Original or track metadata changed")
+        require(not (directory / "recording.mp3").exists(), "Published an incomplete MP3")
+        result = self.finalize(directory)
+        require(result["meta"]["recordingTracks"] and result["mp3"]["440dB"] > -40
+                and result["mp3"]["880dB"] > -40, "Retry lost an audio track")
+        return result
+
     def check_long_microphone(self):
         directory = self.make("long-microphone", 2, 4, 4)
         result = self.finalize(directory)
@@ -181,7 +208,7 @@ def main():
     directory = Path(tempfile.mkdtemp(prefix="posle-media-", dir=args.work_dir))
     check = MediaCheck(args.engine, directory)
     results = {}
-    for name in ("dual_video", "microphone_only", "long_microphone", "offset", "idle_video", "failure"):
+    for name in ("dual_video", "microphone_only", "second_track_retry", "long_microphone", "offset", "idle_video", "failure"):
         try:
             results[name] = {"passed": True, **getattr(check, "check_" + name)()}
             print(f"PASS {name}")

@@ -7,6 +7,37 @@ import AfterCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// One immutable request and a single worker-produced result. The group is
+/// signalled before the UI callback so an immediate switch or quit can collect
+/// the same result without waiting for a callback on its own thread.
+private final class LibraryNoteWrite: @unchecked Sendable {
+    enum Outcome {
+        case saved(CapturedNote)
+        case failed(String, NotesWorkspace?)
+    }
+    let submitted: CapturedNote
+    private let ready = DispatchGroup()
+    private var outcome: Outcome?
+
+    init(_ note: CapturedNote, root: URL, queue: DispatchQueue) {
+        submitted = note
+        ready.enter()
+        queue.async {
+            defer { self.ready.leave() }
+            dispatchPrecondition(condition: .notOnQueue(.main))
+            do { self.outcome = .saved(try NotesStore.writeNote(self.submitted, root: root)) }
+            catch { self.outcome = .failed(error.localizedDescription, try? NotesStore.readWorkspace(root: root)) }
+        }
+    }
+    func notify(_ completion: @escaping @MainActor () -> Void) {
+        ready.notify(queue: .main) { MainActor.assumeIsolated { completion() } }
+    }
+    func result() -> Outcome {
+        ready.wait()
+        return outcome ?? .failed(L("Не удалось сохранить заметку."), nil)
+    }
+}
+
 /// A failed disk/CAS save keeps the full rich draft available when the library
 /// is reopened. The registry lives only for this app session; successful saves
 /// still pass through Rust's revision checks.
@@ -29,10 +60,23 @@ final class LibraryNoteDocument: ObservableObject {
     @Published var saveError = ""
     let notes: NotesStore
     private var pending: Task<Void, Never>?
+    private let writes = DispatchQueue(label: "After.library-note-save", qos: .userInitiated)
+    private var inFlight: LibraryNoteWrite?
+    #if DEBUG
+    private(set) var deliveredForCheck = 0
+    var awaitingWriteForCheck: Bool { inFlight != nil && pending == nil }
+    func waitForCommitBeforeCallbackForCheck() { _ = inFlight?.result() }
+    func pauseWritesForCheck() -> DispatchSemaphore {
+        let gate = DispatchSemaphore(value: 0)
+        writes.async { _ = gate.wait(timeout: .now() + 10) }
+        return gate
+    }
+    #endif
+    private var conflictMessage: String { L("Заметка изменилась в другом окне. Ваши правки сохранены в редакторе.") }
     private init(notes: NotesStore) { self.notes = notes }
     var selectedID: String? { session?.draft.id }
     var draft: CapturedNote? { session?.draft }
-    var dirty: Bool { session?.hasUnsavedChanges == true }
+    var dirty: Bool { inFlight != nil || session?.hasUnsavedChanges == true }
     /// Native List owns focus and arrow keys; its selection still goes through
     /// the same save/conflict gate as clicking a note elsewhere in the app.
     var nativeSelection: Binding<String?> {
@@ -49,22 +93,65 @@ final class LibraryNoteDocument: ObservableObject {
         pending = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
             guard !Task.isCancelled else { return }
-            _ = self?.flush()
+            self?.pending = nil
+            self?.autosave()
         }
     }
-    @discardableResult func flush() -> Bool {
-        pending?.cancel(); pending = nil
-        guard var value = session, value.hasUnsavedChanges else { return true }
-        guard !value.conflicted else { saveError = L("Заметка изменилась в другом окне. Ваши правки сохранены в редакторе."); return false }
-        guard let saved = notes.save(value.draft) else {
-            notes.reload()
-            value.receive(notes.workspace.notes.first { $0.id == value.baseline.id })
+    private func autosave() {
+        guard inFlight == nil, let value = session, value.hasUnsavedChanges, !value.conflicted else { return }
+        let write = startWrite(value.draft)
+        write.notify { [weak self] in
+            #if DEBUG
+            self?.deliveredForCheck += 1
+            #endif
+            guard let self, self.inFlight === write, self.finish(write) else { return }
+            // If another debounce elapsed while the worker was busy, submit
+            // only the latest draft, using the revision just returned by Rust.
+            if self.pending == nil { self.autosave() }
+        }
+    }
+    private func startWrite(_ note: CapturedNote) -> LibraryNoteWrite {
+        let write = LibraryNoteWrite(note, root: notes.root, queue: writes)
+        inFlight = write
+        return write
+    }
+    private func finish(_ write: LibraryNoteWrite) -> Bool {
+        guard inFlight === write else { return false }
+        let result = write.result()
+        inFlight = nil
+        guard var value = session, value.baseline.id == write.submitted.id,
+              value.baseline.revision == write.submitted.revision else { return false }
+        switch result {
+        case let .saved(saved):
+            value.didPersist(saved, submitted: write.submitted)
+            // A refresh may have raced ahead of our callback. Reconcile only
+            // after identifying which revision was created by this editor.
+            value.receive(notes.acceptLibraryRevision(saved))
             session = value
-            saveError = value.conflicted ? L("Заметка изменилась в другом окне. Ваши правки сохранены в редакторе.") : (notes.error ?? L("Не удалось сохранить заметку."))
+            saveError = value.conflicted ? conflictMessage : ""
+            return !value.conflicted
+        case let .failed(message, snapshot):
+            if let snapshot {
+                let current = snapshot.notes.first { $0.id == write.submitted.id }
+                value.receive(current.flatMap { notes.acceptLibraryRevision($0) })
+            }
+            session = value
+            saveError = value.conflicted ? conflictMessage : message
             return false
         }
-        value.didPersist(saved); session = value; saveError = ""
-        return true
+    }
+    private func drain() -> Bool {
+        pending?.cancel(); pending = nil
+        guard let write = inFlight else { return true }
+        return finish(write)
+    }
+    /// Existing synchronous navigation, update and termination gates need a
+    /// durable result. Only these explicit gates wait; typing never does.
+    @discardableResult func flush() -> Bool {
+        guard drain() else { return false }
+        guard let value = session, value.hasUnsavedChanges else { return true }
+        guard !value.conflicted else { saveError = conflictMessage; return false }
+        return finish(startWrite(value.draft))
     }
     @discardableResult func select(_ note: CapturedNote) -> Bool {
         if note.id == selectedID { receive(note); return true }
@@ -74,21 +161,23 @@ final class LibraryNoteDocument: ObservableObject {
         return true
     }
     func receive(_ note: CapturedNote?) {
-        guard var value = session else { return }
+        // During a write, workspace may already contain our own revision.
+        // finish() consumes its latest value together with the actual receipt.
+        guard inFlight == nil, var value = session else { return }
         value.receive(note); session = value
-        if value.conflicted { saveError = L("Заметка изменилась в другом окне. Ваши правки сохранены в редакторе.") }
+        if value.conflicted { saveError = conflictMessage }
     }
     @discardableResult func clear() -> Bool {
         guard flush() else { return false }
         session = nil; saveError = ""; notes.selectedNoteID = nil
         return true
     }
-    func reloadPersisted() {
-        guard let id = selectedID else { return }
-        notes.reload()
-        if let note = notes.workspace.notes.first(where: { $0.id == id }) {
-            session = NoteEditingSession(note: note); saveError = ""; notes.error = nil
-        }
+    func reloadPersisted(expectedID: String? = nil) {
+        guard let id = selectedID, expectedID == nil || id == expectedID else { return }
+        _ = drain()
+        guard notes.reload() else { saveError = notes.error ?? conflictMessage; return }
+        guard let note = notes.workspace.notes.first(where: { $0.id == id }) else { saveError = conflictMessage; return }
+        session = NoteEditingSession(note: note); saveError = ""; notes.error = nil
     }
     @discardableResult func moveToFolder(_ name: String, expectedID: String) -> Bool {
         guard selectedID == expectedID, draft?.trashedAt == nil else { return false }
@@ -103,6 +192,7 @@ final class LibraryNoteDocument: ObservableObject {
         return flush()
     }
     @discardableResult func saveCopy() -> CapturedNote? {
+        _ = drain()
         guard let session else { return nil }
         var preserveMeeting = true
         if let meetingID = session.draft.meetingID {
@@ -139,6 +229,7 @@ struct NotesLibraryView: View {
     @State private var linkingNote: CapturedNote?
     @State private var deleting: CapturedNote?
     @State private var confirmReload = false
+    @State private var reloadID: String?
     init(notes: NotesStore, filterController: MaterialFilterController? = nil) {
         self.notes = notes
         _document = StateObject(wrappedValue: LibraryNoteDocument.shared(notes: notes))
@@ -293,7 +384,9 @@ struct NotesLibraryView: View {
                 Button(L("Отмена"), role: .cancel) { deleting = nil }
             } message: { Text(L("Вложения этой заметки тоже будут удалены.")) }
             .confirmationDialog(L("Открыть сохранённую версию?"), isPresented: $confirmReload, titleVisibility: .visible) {
-                Button(L("Открыть сохранённую версию"), role: .destructive) { document.reloadPersisted() }
+                Button(L("Открыть сохранённую версию"), role: .destructive) {
+                    if let reloadID { document.reloadPersisted(expectedID: reloadID) }
+                }
                 Button(L("Продолжить редактирование"), role: .cancel) {}
             } message: { Text(L("Несохранённые правки в этом редакторе будут заменены.")) }
     }
@@ -434,7 +527,7 @@ struct NotesLibraryView: View {
                         if document.session?.conflicted != true { Button(L("Повторить")) { _ = document.flush() } }
                         Button(L("Сохранить копию")) { if let saved = document.saveCopy() { select(saved, reveal: true) } }
                             .accessibilityIdentifier("notes.conflict.copy")
-                        if persisted != nil { Button(L("Открыть сохранённую версию…")) { confirmReload = true } }
+                        if let persisted { Button(L("Открыть сохранённую версию…")) { reloadID = persisted.id; confirmReload = true } }
                     }.font(AppTypography.caption)
                 }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(Ink.warning.opacity(0.06))
             }
