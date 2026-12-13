@@ -132,8 +132,16 @@ final class LibraryNoteDocument: ObservableObject {
             return !value.conflicted
         case let .failed(message, snapshot):
             if let snapshot {
-                let current = snapshot.notes.first { $0.id == write.submitted.id }
-                value.receive(current.flatMap { notes.acceptLibraryRevision($0) })
+                if let current = snapshot.notes.first(where: { $0.id == write.submitted.id }) {
+                    value.receive(notes.acceptLibraryRevision(current))
+                } else {
+                    // A second writer deleted the note. Only retire the stale
+                    // row we edited, preserving any later refresh and the draft.
+                    notes.workspace.notes.removeAll {
+                        $0.id == write.submitted.id && $0.revision == write.submitted.revision
+                    }
+                    value.receive(nil)
+                }
             }
             session = value
             saveError = value.conflicted ? conflictMessage : message

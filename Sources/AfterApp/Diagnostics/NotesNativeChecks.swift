@@ -322,6 +322,23 @@ enum NotesNativeChecks {
                    "Late success rolled back another writer or lost subsequent typing")
         document.reloadPersisted()
         try expect(document.clear(), "Could not clear the recovered document")
+
+        guard let removed = notes.capture(text: "remove in another window"), document.select(removed)
+            else { throw AppError.message("Cannot prepare deletion fixture") }
+        let deletion = document.pauseWritesForCheck()
+        document.edit { $0.text = "draft after deletion" }
+        try await waitUntil { document.awaitingWriteForCheck }
+        let otherWindow = NotesStore(root: root)
+        otherWindow.purge(removed)
+        deletion.signal()
+        try await waitUntil { document.session?.conflicted == true }
+        try expect(otherWindow.error == nil && !notes.workspace.notes.contains(where: { $0.id == removed.id }) &&
+                   document.draft?.text == "draft after deletion" && !document.flush(),
+                   "An external deletion left a stale row or discarded the draft")
+        guard let recovery = document.saveCopy() else { throw AppError.message("Deleted note draft was lost") }
+        let copy = try read(recovery.id)
+        try expect(copy.id != removed.id && copy.text == "draft after deletion" && document.clear(),
+                   "A draft saved as a copy resurrected the removed note")
     }
     /// The disclosure and existence checks use the object's profile, regardless
     /// of which unrelated folder is currently selected in the sidebar.
