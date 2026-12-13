@@ -356,12 +356,25 @@ fn query_and_prompt_budgets_are_unicode_safe_and_drop_unsupplied_sources() {
 
 #[test]
 fn public_answer_uses_existing_settings_and_localhost_ai_stack() {
+    answer_through_local_stack(false);
+}
+
+#[test]
+fn jarvis_voice_plan_reaches_local_hybrid_retrieval_and_cited_answer() {
+    answer_through_local_stack(true);
+}
+
+fn answer_through_local_stack(materials: bool) {
     let root = enabled_root();
-    note(root.path(), "one", "Пилот начинается в пятницу.");
+    note(root.path(), "one", if materials { "Бюджет пилота — сто рублей." } else { "Пилот начинается в пятницу." });
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
-    atomic_json(&root.path().join("settings.json"),&json!({"features":{"assistant":true,"cards":true,"tasks":true,"calendar":true,"semanticSearch":true},"mode":"local","localProvider":"lmstudio","localEndpoint":format!("http://{address}"),"localModel":"fixture-model"})).unwrap();
+    atomic_json(&root.path().join("settings.json"),&json!({"features":{"assistant":true,"knowledgeBase":materials,"cards":true,"tasks":true,"calendar":true,"semanticSearch":true},"mode":"local","localProvider":"lmstudio","localEndpoint":format!("http://{address}"),"localModel":"fixture-model"})).unwrap();
+    let vectors = materials.then(crate::semantic::Fixture::start);
+    if let Some(fixture) = &vectors {
+        publish_vectors(root.path(), fixture);
+    }
     let server = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut generated = false;
@@ -412,14 +425,31 @@ fn public_answer_uses_existing_settings_and_localhost_ai_stack() {
                     serde_json::from_str(request["messages"][1]["content"].as_str().unwrap())
                         .unwrap();
                 generated = true;
-                json!({"choices":[{"finish_reason":"stop","message":{"content":one_answer(&prompt,"note").to_string()}}]})
+                let mut reply = one_answer(&prompt,"note");
+                if materials {
+                    assert_eq!(prompt["retrieval"]["localSemantic"], true);
+                    assert_eq!(prompt["sources"][0]["noteID"], "one");
+                    assert!(prompt["calendarCoverage"].is_null());
+                    reply["paragraphs"][0]["text"] = json!("Бюджет пилота — сто рублей.");
+                }
+                json!({"choices":[{"finish_reason":"stop","message":{"content":reply.to_string()}}]})
             };
             let response = body.to_string();
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",response.len(),response).unwrap();
         }
         assert!(generated);
     });
-    let result = answer(root.path(), &input("пилот")).unwrap();
+    let result = if let Some(fixture) = vectors {
+        let calls = fixture.calls();
+        let reply = crate::request(&json!({"root":root.path(),"command":"voice-plan",
+            "text":"What is the spending cap?", "query":["spending cap", "cost ceiling"],
+            "materialsOnly":true, "questionOnly":true, "calendar":calendar()})).unwrap();
+        assert_eq!(fixture.calls(), calls + 1);
+        assert_eq!(reply["status"], "answered");
+        reply["knowledgeAnswer"].clone()
+    } else {
+        answer(root.path(), &input("пилот")).unwrap()
+    };
     server.join().unwrap();
     assert_eq!(result["title"], "О пилоте");
     assert_eq!(result["sources"][0]["kind"], "note");
@@ -896,4 +926,195 @@ fn lookup_exposes_semantic_outcome_independently_of_lexical_results() {
     let unavailable = lookup(root.path(), &matching).unwrap();
     assert_eq!(unavailable["semanticStatus"], "unavailable");
     assert!(!unavailable["sources"].as_array().unwrap().is_empty());
+}
+
+fn jarvis_root() -> tempfile::TempDir {
+    let root = enabled_root();
+    atomic_json(&root.path().join("settings.json"), &json!({
+        "features":{"assistant":true,"cards":true,"tasks":true,"calendar":true,
+                    "knowledgeBase":true,"semanticSearch":true}
+    })).unwrap();
+    root
+}
+
+fn publish_vectors(root: &Path, fixture: &crate::semantic::Fixture) {
+    crate::semantic::dispatch(root, &json!({"command":"semantic-config","config":fixture.config()})).unwrap();
+    for _ in 0..4 {
+        let response = crate::semantic::dispatch(root, &json!({"command":"semantic-refresh","maxDocuments":32})).unwrap();
+        if response["complete"] == true {
+            return;
+        }
+    }
+    panic!("Synthetic index did not finish");
+}
+
+fn materials(question: &str) -> Value {
+    json!({"text":question, "query":question, "materialsOnly":true})
+}
+
+#[test]
+fn jarvis_controlled_ru_en_top_one_lexical_vs_hybrid() {
+    // Controlled embeddings measure retrieval, not model quality. Expectations
+    // are canonical routes, not text matches or IDs supplied by an answer model.
+    let dir = jarvis_root();
+    let root = dir.path();
+    note(root, "funding", "Бюджет — 250 рублей.");
+    let meeting = meeting(root);
+    let mut meta = safe_json(&meeting.join("meta.json"), 1_048_576).unwrap();
+    meta["status"] = json!("ready");
+    atomic_json(&meeting.join("meta.json"), &meta).unwrap();
+    atomic_json(&meeting.join("transcript.json"), &json!({"segments":[{
+        "id":7,"start":23.25,"end":26.0,"text":"Resilience requires an offline replica."
+    }]})).unwrap();
+    let cases = [
+        ("бюджет", "note"), ("resilience", "transcript"),
+        ("лимит расходов", "note"), ("spending cap", "note"),
+        ("запас прочности", "transcript"), ("fault tolerance", "transcript"),
+        ("budget", "note"), ("устойчивость", "transcript"),
+    ];
+    let evaluate = |status: &str| {
+        let mut correct = 0;
+        for (question, kind) in cases {
+            let found = lookup(root, &materials(question)).unwrap();
+            assert_eq!(found["semanticStatus"], status);
+            let sources = found["sources"].as_array().unwrap();
+            let unique: HashSet<_> = sources.iter().map(|s| s["id"].as_str().unwrap()).collect();
+            assert_eq!(sources.len(), unique.len(), "Duplicate evidence for {question}");
+            let Some(top) = sources.first() else { continue };
+            if top["kind"] == kind {
+                if kind == "note" {
+                    assert_eq!(top["noteID"], "funding");
+                } else {
+                    assert_eq!(top["meetingID"], "meeting-one");
+                    assert_eq!(top["segmentID"], 7);
+                    assert_eq!(top["start"], 23.25);
+                }
+                assert_eq!(validate_source(root,&json!({"source":top, "materialsOnly":true})).unwrap()["valid"], true);
+                correct += 1;
+            }
+        }
+        correct
+    };
+    let baseline = evaluate("disabled");
+    let fixture = crate::semantic::Fixture::start();
+    publish_vectors(root, &fixture);
+    let hybrid = evaluate("ready");
+    eprintln!("Controlled Jarvis top-1: text {baseline}/8, hybrid {hybrid}/8");
+    assert_eq!((baseline, hybrid), (2, 8));
+}
+
+#[test]
+fn jarvis_filters_hidden_sources_before_semantic_limit_and_rechecks_after_generation() {
+    let dir = jarvis_root();
+    let root = dir.path();
+    let folder = crate::folders::save(root, crate::folders::Folder {
+        id: "selected".into(), name: "Selected".into(), revision: 0, overrides: json!({}),
+    }).unwrap();
+    for i in 0..31 {
+        note(root, &format!("foreign-{i}"), "Бюджет вне выбранной папки");
+    }
+    let mut selected = note(root, "z-selected", "Бюджет — 40 рублей.");
+    selected.folder_id = Some(folder.id.clone());
+    let selected = crate::notes::save_note(root, selected).unwrap();
+    let fixture = crate::semantic::Fixture::start();
+    publish_vectors(root, &fixture);
+    let mut request = materials("spending cap");
+    request["folderID"] = json!(folder.id);
+    let answer = answer_with(root, &request, |prompt| {
+        assert_eq!(prompt["sources"].as_array().unwrap().len(), 1);
+        assert_eq!(prompt["sources"][0]["noteID"], "z-selected");
+        crate::notes::trash_note(root, &selected.id, selected.revision, false)?;
+        Ok(one_answer(prompt, "note"))
+    }).unwrap();
+    assert!(answer["warnings"].as_array().unwrap().iter().any(|w|w.as_str().unwrap().contains("устаревшим")));
+    assert_eq!(answer["sources"], json!([]));
+    assert_eq!(lookup(root, &request).unwrap()["sources"], json!([]));
+}
+
+#[test]
+fn jarvis_skips_empty_and_remote_queries_and_keeps_text_when_local_model_is_unavailable() {
+    let dir = jarvis_root();
+    let root = dir.path();
+    note(root, "funding", "Бюджет — 50 рублей.");
+    let fixture = crate::semantic::Fixture::start();
+    publish_vectors(root, &fixture);
+    let calls = fixture.calls();
+    assert!(answer_with(root, &materials("  "), |_| panic!("empty question")).is_err());
+    let mut empty = materials("What is the spending cap?");
+    empty["query"] = json!(["", "?", "  "]);
+    assert_eq!(answer_with(root,&empty, |_| panic!("empty terms")).unwrap()["sources"], json!([]));
+    let mut config = fixture.config();
+    config.allow_cloud = true;
+    for endpoint in [config.endpoint.clone(), "https://example.invalid/v1".to_string()] {
+        config.endpoint = endpoint;
+        crate::semantic::dispatch(root,&json!({"command":"semantic-config","config":config})).unwrap();
+        let found = lookup(root,&materials("бюджет")).unwrap();
+        assert_eq!(found["semanticStatus"], "disabled");
+        assert_eq!(found["sources"][0]["noteID"], "funding");
+    }
+    assert_eq!(fixture.calls(), calls);
+    let config = fixture.config();
+    drop(fixture);
+    crate::semantic::dispatch(root,&json!({"command":"semantic-config","config":config})).unwrap();
+    let found = lookup(root,&materials("бюджет")).unwrap();
+    assert_eq!(found["semanticStatus"], "unavailable");
+    assert_eq!(found["sources"][0]["noteID"], "funding");
+    assert_eq!(lookup(root,&materials("spending cap")).unwrap()["sources"], json!([]));
+}
+
+#[test]
+fn jarvis_rechecks_scope_and_permissions_after_embeddings() {
+    let dir = jarvis_root();
+    let root = dir.path();
+    note(root, "funding", "Бюджет — 50 рублей.");
+    task(root, "Бюджет");
+    let fixture = crate::semantic::Fixture::start();
+    publish_vectors(root, &fixture);
+    let request = materials("spending cap");
+    let before = lookup(root, &request).unwrap();
+    assert_eq!(before["sources"].as_array().unwrap().len(), 1);
+    let source = before["sources"][0].clone();
+    let settings = root.join("settings.json");
+    fixture.on_next_call(move || {
+        atomic_json(&settings,&json!({"features":{"assistant":true,"semanticSearch":true}})).unwrap();
+    });
+    let after = answer_with(root,&request, |_|panic!("revoked source reached answer model")).unwrap();
+    assert_eq!(after["sources"], json!([]));
+    assert_eq!(validate_source(root,&json!({"source":source,"materialsOnly":true})).unwrap()["valid"], false);
+}
+
+#[test]
+fn jarvis_keeps_vector_only_evidence_local_and_invalidates_changed_versions() {
+    let dir = jarvis_root();
+    let root = dir.path();
+    let mut version = note(root, "funding", "Бюджет — 50 рублей.");
+    let fixture = crate::semantic::Fixture::start();
+    publish_vectors(root, &fixture);
+    let request = materials("spending cap");
+    let settings = root.join("settings.json");
+    let mut saved = safe_json(&settings, 1_048_576).unwrap();
+    let calls = fixture.calls();
+    saved["mode"] = json!("cloud");
+    atomic_json(&settings, &saved).unwrap();
+    let skipped = answer_with(root, &request, |_| panic!("semantic-only evidence reached cloud")).unwrap();
+    assert_eq!(skipped["sources"], json!([]));
+    assert_eq!(fixture.calls(), calls);
+    saved["mode"] = json!("local");
+    saved["localProvider"] = json!("lmstudio");
+    saved["localEndpoint"] = json!("https://example.invalid");
+    atomic_json(&settings, &saved).unwrap();
+    assert!(answer(root, &request).unwrap_err().to_string().contains("локальный HTTP"));
+    saved["localEndpoint"] = json!("");
+    atomic_json(&settings, &saved).unwrap();
+    let result = answer_with(root, &request, |prompt| {
+        saved["features"]["semanticSearch"] = json!(false);
+        atomic_json(&settings, &saved)?;
+        Ok(one_answer(prompt,"note"))
+    }).unwrap();
+    assert_eq!(result["sources"], json!([]));
+    saved["features"]["semanticSearch"] = json!(true);
+    atomic_json(&settings, &saved).unwrap();
+    version.text = "Обновлённая встреча".into();
+    crate::notes::save_note(root, version).unwrap();
+    assert_eq!(lookup(root,&request).unwrap()["sources"], json!([]));
 }

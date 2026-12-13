@@ -1043,11 +1043,32 @@ pub fn search(
     key: &str,
     binding: Option<&str>,
 ) -> Result<Value> {
+    search_with(root, query, limit, key, binding, None)
+}
+
+/// No credential, caller-selected endpoint, model pull, or index refresh on
+/// this path. Scope is checked before ranks are assigned, not after top-k.
+pub(crate) fn search_materials(root: &Path, query: &str, limit: usize, scope: &Value) -> Result<Value> {
+    search_with(root, query, limit, "", None, Some(scope))
+}
+
+fn local_material_model(c: &Config) -> Result<bool> {
+    Ok(!c.allow_cloud && is_local(&endpoint(c)?) && !c.model.to_lowercase().contains("cloud"))
+}
+
+fn search_with(
+    root: &Path,
+    query: &str,
+    limit: usize,
+    key: &str,
+    binding: Option<&str>,
+    materials: Option<&Value>,
+) -> Result<Value> {
     if !crate::ai::live_features(root)?.semantic_search {
         return Ok(json!({"hits":[],"enabled":false}));
     }
     let c = config(root)?;
-    if !c.enabled {
+    if !c.enabled || (materials.is_some() && !local_material_model(&c)?) {
         return Ok(json!({"hits":[],"enabled":false}));
     }
     ensure!(
@@ -1063,13 +1084,30 @@ pub fn search(
     if m != manifest(&c) {
         return Ok(json!({"hits":[],"enabled":true,"needsRefresh":true}));
     }
+    let mut request_config = c.clone();
+    if let Some(scope) = materials {
+        let mut url = endpoint(&c)?;
+        if url.host_str() == Some("localhost") {
+            // Never rely on DNS when the policy requires loopback transport.
+            url.set_host(Some("127.0.0.1"))?;
+            request_config.endpoint = url.to_string();
+        }
+        // A loopback Ollama instance can route models to remote hosts.
+        // Only the model name is sent until the local installation is verified.
+        if c.provider == "ollama" {
+            let info = response(client(5)?.post(api_url(&request_config, "api/show")?)
+                .json(&json!({"model":c.model})).send()?)?;
+            ensure!(info.is_object() && ["remote_host", "remote_model"].iter()
+                .all(|key| info.get(*key).is_none_or(|v| v.is_null() || v == "")),
+                "Модель смыслового поиска недоступна");
+        }
+        crate::knowledge::material_profile(root, scope)?;
+        ensure!(cached_manifest_is_current(root, &m), "Настройки поиска изменились");
+    }
     enabled_features(root)?;
-    let q = embed(root, &c, &[query.into()], true, key)?.remove(0);
-    enabled_features(root)?;
-    ensure!(
-        config(root)?.enabled && manifest(&config(root)?) == m,
-        "Настройки поиска изменились"
-    );
+    let q = embed(root, &request_config, &[query.into()], true, key)?.remove(0);
+    ensure!(cached_manifest_is_current(root, &m), "Настройки поиска изменились");
+    let profiles = materials.map(|scope| crate::knowledge::material_profile(root, scope)).transpose()?;
     let mut top = Vec::<(f64, Value)>::new();
     let mut statement =
         db.prepare("SELECT source,vector FROM vectors WHERE generation=?1 ORDER BY id LIMIT ?2")?;
@@ -1093,8 +1131,16 @@ pub fn search(
     top.sort_by(|a, b| b.0.total_cmp(&a.0));
     let mut hits = Vec::new();
     let mut seen = HashSet::new();
-    for (cosine, s) in top {
-        if seen.contains(s["id"].as_str().unwrap_or("")) || !current(root, &s) {
+    for (cosine, mut s) in top {
+        if seen.contains(s["id"].as_str().unwrap_or("")) {
+            continue;
+        }
+        if let (Some(scope), Some(profiles)) = (materials, profiles.as_ref()) {
+            let Some(checked) = crate::knowledge::material_hit(root, profiles, scope, s) else {
+                continue;
+            };
+            s = checked;
+        } else if !current(root, &s) {
             continue;
         }
         seen.insert(s["id"].as_str().unwrap_or("").to_owned());
@@ -1103,7 +1149,12 @@ pub fn search(
             break;
         }
     }
-    Ok(json!({"hits":hits,"enabled":true,"generation":g,"model":c.model}))
+    let mut result = json!({"hits":hits,"enabled":true,"generation":g,"model":c.model});
+    if materials.is_some() {
+        ensure!(cached_manifest_is_current(root, &m), "Настройки поиска изменились");
+        result["configFingerprint"] = json!(m);
+    }
+    Ok(result)
 }
 pub fn dispatch(root: &Path, input: &Value) -> Result<Value> {
     if ["semantic-check", "semantic-models", "semantic-pull"]
@@ -1280,3 +1331,5 @@ pub fn dispatch(root: &Path, input: &Value) -> Result<Value> {
 #[cfg(test)]
 #[path = "semantic/tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::Fixture;

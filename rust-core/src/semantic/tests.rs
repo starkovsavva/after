@@ -10,7 +10,7 @@ use std::thread;
 
 /// Protocol/ordering fixture. Deliberately assigned vectors verify plumbing,
 /// freshness and rank fusion; they do NOT measure a real model's RU/EN quality.
-struct Fixture {
+pub(crate) struct Fixture {
     endpoint: String,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
@@ -19,7 +19,7 @@ struct Fixture {
     payloads: Arc<Mutex<Vec<Value>>>,
 }
 impl Fixture {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -94,9 +94,11 @@ impl Fixture {
                                 .map(|(index, text)| {
                                     let t = text.as_str().unwrap().to_lowercase();
                                     let v = if t.contains("устойчив") || t.contains("resilien")
+                                        || t.contains("fault tolerance") || t.contains("запас прочности")
                                     {
                                         vec![1.0, 0.0, 0.0]
-                                    } else if t.contains("budget") || t.contains("бюджет") {
+                                    } else if t.contains("budget") || t.contains("бюджет")
+                                        || t.contains("spending cap") || t.contains("лимит расходов") {
                                         vec![0.0, 1.0, 0.0]
                                     } else {
                                         vec![0.0, 0.0, 1.0]
@@ -125,7 +127,15 @@ impl Fixture {
             payloads,
         }
     }
-    fn config(&self) -> Config {
+    pub(crate) fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn on_next_call(&self, callback: impl FnOnce() + Send + 'static) {
+        *self.hook.lock().unwrap() = Some(Box::new(callback));
+    }
+
+    pub(crate) fn config(&self) -> Config {
         Config {
             enabled: true,
             provider: "openai".into(),

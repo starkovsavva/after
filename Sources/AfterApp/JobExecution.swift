@@ -224,7 +224,12 @@ extension AppStore {
         try validateJobRevision(job)
         let snapshot = config.settings
         var usesLocalRuntime = job.resource == "local-heavy" || ["transcribe", "diarize", "finalize", "dictate"].contains(config.command)
-        if config.command == "voice-plan", !config.isKnowledgeBaseQuestion, !isPreview, availableFeatures.semanticSearch {
+        // Local materials questions may also embed a query. Share the same
+        // lease as answer generation, including for older queued jobs. Keep
+        // the keychain and calendar exclusions in executionJobInput above.
+        if config.isKnowledgeBaseQuestion {
+            usesLocalRuntime = usesLocalRuntime || snapshot.mode == "local"
+        } else if config.command == "voice-plan", !isPreview, availableFeatures.semanticSearch {
             struct SemanticSettings: Decodable { var config: SemanticSearchConfiguration }
             let data = try RustBridge.shared.get().request(root: root, command: "semantic-config")
             let semantic = try JSONDecoder().decode(SemanticSettings.self, from: data).config

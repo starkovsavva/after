@@ -13,6 +13,8 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+mod hybrid;
+pub(crate) use hybrid::{material_hit, material_profile};
 mod project_brief;
 pub(crate) use project_brief::{project_brief, validate_project_source};
 
@@ -80,6 +82,8 @@ struct Candidate {
     source: Source,
     score: usize,
     recent: f64,
+    // Set only when a local vector is the sole reason to include a material.
+    semantic_manifest: Option<String>,
 }
 struct Retrieval {
     candidates: Vec<Candidate>,
@@ -570,6 +574,7 @@ fn calendar_snapshot(
             source: s,
             score: 0,
             recent: -(begin - now).abs(),
+            semantic_manifest: None,
         });
     }
     found.sort_by(|a, b| {
@@ -788,6 +793,8 @@ fn retrieve_for(root: &Path, input: &Value, navigation: bool) -> Result<Retrieva
     let features = if input["folderID"].is_string() { profiles.features_for(input)? } else { crate::ai::live_features(root)? };
     let materials_only = input["materialsOnly"] == true;
     ensure!(!materials_only || features.knowledge_base, "Включите базу знаний в настройках → Возможности.");
+    ensure!(!materials_only || input["folderID"].is_null() || input["folderID"].is_string(),
+            "Некорректная область вопроса");
     ensure!(root.is_absolute(), "Нужен абсолютный путь библиотеки");
     let question = input["text"]
         .as_str()
@@ -940,6 +947,7 @@ fn retrieve_for(root: &Path, input: &Value, navigation: bool) -> Result<Retrieva
                         source: s,
                         score: relevance,
                         recent,
+                        semantic_manifest: None,
                     });
                     if active {
                         open += 1;
@@ -988,7 +996,9 @@ fn retrieve_for(root: &Path, input: &Value, navigation: bool) -> Result<Retrieva
             let mut recent = 0;
             for (relevance, note, body) in notes {
                 if relevance == 0 {
-                    if recent >= 4 {
+                    // A recent but unrelated note is not a lexical vote and
+                    // must not replace the matching chunk from semantic search.
+                    if materials_only || recent >= 4 {
                         continue;
                     }
                     recent += 1;
@@ -1023,6 +1033,7 @@ fn retrieve_for(root: &Path, input: &Value, navigation: bool) -> Result<Retrieva
                     source: s,
                     score: relevance,
                     recent: note.updated_at,
+                    semantic_manifest: None,
                 });
             }
         }
@@ -1163,6 +1174,7 @@ fn retrieve_for(root: &Path, input: &Value, navigation: bool) -> Result<Retrieva
                             source: s,
                             score: 1,
                             recent: hit["createdAt"].as_f64().unwrap_or(0.0),
+                            semantic_manifest: None,
                         });
                     }
                 }
@@ -1176,15 +1188,21 @@ fn retrieve_for(root: &Path, input: &Value, navigation: bool) -> Result<Retrieva
     // Semantic ranks are ordinal votes, never added to raw BM25 scores. Model
     // outages preserve lexical retrieval and never block access to originals.
     let mut semantic_status = "disabled";
-    if features.semantic_search && !materials_only && !queries.is_empty() {
-        let key = input["embeddingAPIKey"].as_str().unwrap_or("");
-        match crate::semantic::search(
-            root,
-            question,
-            30,
-            key,
-            input["embeddingConfigFingerprint"].as_str(),
-        ) {
+    if features.semantic_search && !queries.is_empty()
+        && (!materials_only || profiles.settings_for(input)?.mode == "local")
+    {
+        let semantic = if materials_only {
+            crate::semantic::search_materials(root, question, 30, input)
+        } else {
+            crate::semantic::search(
+                root,
+                question,
+                30,
+                input["embeddingAPIKey"].as_str().unwrap_or(""),
+                input["embeddingConfigFingerprint"].as_str(),
+            )
+        };
+        match semantic {
             Ok(result) => {
                 semantic_status = if result["enabled"] != true { "disabled" }
                     else if result["needsRefresh"] == true { "needsRefresh" }
@@ -1207,6 +1225,17 @@ fn retrieve_for(root: &Path, input: &Value, navigation: bool) -> Result<Retrieva
                     if !current(root, &s, input).unwrap_or(false) {
                         continue;
                     }
+                    // A replacement may have the same route as an earlier
+                    // lexical hit. Never give its vote to an obsolete excerpt.
+                    if materials_only && seen.contains(&s.id) {
+                        if let Some(old) = candidates.iter_mut().find(|c| c.source.id == s.id) {
+                            if old.source.source_fingerprint != s.source_fingerprint {
+                                old.source = s.clone();
+                                old.semantic_manifest = result["configFingerprint"].as_str().map(str::to_owned);
+                                fusion.remove(&s.id);
+                            }
+                        }
+                    }
                     let rank = hit["rank"].as_u64().unwrap_or(1).max(1) as f64;
                     *fusion.entry(s.id.clone()).or_default() += 1.0 / (60.0 + rank);
                     if seen.insert(s.id.clone()) {
@@ -1214,6 +1243,7 @@ fn retrieve_for(root: &Path, input: &Value, navigation: bool) -> Result<Retrieva
                             source: s,
                             score: 1,
                             recent: 0.0,
+                            semantic_manifest: result["configFingerprint"].as_str().map(str::to_owned),
                         });
                     }
                 }
@@ -1247,6 +1277,7 @@ fn retrieve_for(root: &Path, input: &Value, navigation: bool) -> Result<Retrieva
                             source: s,
                             score: 1,
                             recent: 0.0,
+                            semantic_manifest: None,
                         });
                     }
                 }
@@ -1327,6 +1358,9 @@ fn fallback(warnings: Vec<String>, truncated: bool) -> Value {
 fn pack(input: &Value, retrieval: &mut Retrieval) -> Result<Value> {
     let (now, offset) = validate_clock(input)?;
     let mut prompt = json!({"question":input["text"],"now":date_text(now,offset),"timeZoneOffsetMinutes":offset,"calendarCoverage":retrieval.calendar,"retrieval":{"method":"bounded RU/EN FTS + optional cosine vectors with reciprocal rank fusion + current structured snapshots","mayBeIncomplete":true},"sources":retrieval.candidates.iter().map(|c|serde_json::to_value(&c.source).expect("source")).collect::<Vec<_>>()});
+    if input["materialsOnly"] == true && retrieval.semantic_status == "ready" {
+        prompt["retrieval"]["localSemantic"] = json!(true);
+    }
     if let Some(topics) = input["previousQuestions"].as_array().filter(|topics| !topics.is_empty()) {
         prompt["previousQuestionsForContextOnly"] = json!(topics);
     }
@@ -1356,7 +1390,7 @@ pub fn lookup(root: &Path, input: &Value) -> Result<Value> {
     let sources = retrieval
         .candidates
         .into_iter()
-        .filter(|c| current(root, &c.source, input).unwrap_or(false))
+        .filter(|c| c.still_allowed(root, input))
         .map(|c| c.source)
         .collect::<Vec<_>>();
     Ok(json!({"sources":sources,"warnings":retrieval.warnings,"truncated":retrieval.truncated,"semanticStatus":retrieval.semantic_status}))
@@ -1438,16 +1472,7 @@ pub(crate) fn embedding_documents(
         .filter(|n| n.trashed_at.is_none() && n.kind != "task")
     {
         if !profiles.features_for(&json!({"noteID":note.id}))?.semantic_search { continue; }
-        let body = format!(
-            "{}\n{}\n{}",
-            note.text,
-            note.tags.join(" "),
-            note.attachments
-                .iter()
-                .map(|a| a.extracted_text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
+        let body = hybrid::embedding_body(&note);
         let title = if note.title.is_empty() {
             short(note.text.lines().next().unwrap_or("Заметка"), 160)
         } else {
@@ -1530,19 +1555,42 @@ pub(crate) fn embedding_documents(
 
 /// A native-only read operation. No task, note, card, calendar or claim mutation.
 pub fn answer(root: &Path, input: &Value) -> Result<Value> {
-    answer_with(root, input, |prompt| {
+    answer_with_context(root, input, |prompt, context| {
+        let settings = crate::ai::settings_for_input(root,input)?;
+        if input["materialsOnly"] == true && context.semantic_status == "ready" {
+            // This entry point enforces a loopback URL and a local model. Its
+            // discovery round-trip can outlive an edit or permission change.
+            ensure!(settings.mode == "local",
+                "Профиль модели изменился во время ответа. Повторите вопрос.");
+            return crate::ai::generate_local_checked(
+                &settings, SYSTEM, &prompt.to_string(), &schema(), None, || {
+                    material_profile(root, input)?;
+                    ensure!(context.candidates.iter().all(|c| c.still_allowed(root, input)),
+                        "Настройки поиска изменились");
+                    Ok(())
+                },
+            );
+        }
         crate::ai::generate(
-            &crate::ai::settings_for_input(root,input)?,
+            &settings,
             SYSTEM,
             &prompt.to_string(),
             &schema(),
         )
     })
 }
+#[cfg(test)]
 fn answer_with(
     root: &Path,
     input: &Value,
     mut generate: impl FnMut(&Value) -> Result<Value>,
+) -> Result<Value> {
+    answer_with_context(root, input, |prompt, _| generate(prompt))
+}
+fn answer_with_context(
+    root: &Path,
+    input: &Value,
+    mut generate: impl FnMut(&Value, &Retrieval) -> Result<Value>,
 ) -> Result<Value> {
     ensure!(crate::ai::live_features_for_input(root,input)?.assistant, "Включите «Помощник» в профиле папки или настройках → Возможности.");
     let mut model_settings=crate::ai_config::FeatureResolver::new(root)?.settings_for(input)?;
@@ -1552,7 +1600,7 @@ fn answer_with(
     // evidence to the generative model, including newly revoked cloud grants.
     let before = retrieval.candidates.len();
     retrieval.candidates.retain(|candidate| {
-        current(root, &candidate.source, input).unwrap_or(false)
+        candidate.still_allowed(root, input)
             && (candidate.source.kind != "code"
                 || crate::code_index::answer_allowed(root, &serde_json::to_value(&candidate.source).unwrap_or(Value::Null)))
     });
@@ -1564,7 +1612,7 @@ fn answer_with(
         return Ok(fallback(retrieval.warnings, retrieval.truncated));
     }
     ensure!(crate::ai::live_features_for_input(root,input)?.assistant, "Включите «Помощник» в профиле папки или настройках → Возможности.");
-    let generated = generate(&prompt)?;
+    let generated = generate(&prompt, &retrieval)?;
     let mut current_settings=crate::ai_config::FeatureResolver::new(root)?.settings_for(input)?;
     current_settings.features=crate::domain::config::AppFeatures::default();
     ensure!(serde_json::to_value(&current_settings)?==serde_json::to_value(&model_settings)?,"Профиль модели изменился во время ответа. Повторите вопрос.");
@@ -1578,7 +1626,7 @@ fn answer_with(
     let supplied: HashMap<_, _> = retrieval
         .candidates
         .iter()
-        .map(|c| (c.source.id.as_str(), &c.source))
+        .map(|c| (c.source.id.as_str(), c))
         .collect();
     for paragraph in &draft.paragraphs {
         ensure!(
@@ -1604,8 +1652,7 @@ fn answer_with(
         if valid.contains(id) {
             continue;
         }
-        let s = supplied[id.as_str()];
-        if current(root, s, input).unwrap_or(false) {
+        if supplied[id.as_str()].still_allowed(root, input) {
             valid.insert(id.clone());
         }
     }
