@@ -181,6 +181,14 @@ enum ReleaseNotesCatalog {
                 ("knowledge.note-search", .changed, "При поиске заметок через Джарвиса After больше не проверяет все записи встреч. Поиск по словам работает без модели.")]),
             update("queue", "Фоновые задачи", "list.bullet.rectangle", "ai", [
                 ("queue.meeting-refresh", .changed, "После обработки встречи After обновляет её данные, не прерывая работу с другой встречей.")])
+        ]),
+        Entry(version: "0.21.0", updates: [
+            update("notes", "Заметки", "note.text", "notes", [
+                ("notes.row-storage", .changed, "Заметки сохраняются по отдельности. Перед переходом After создаёт резервную копию базы. Для новой базы нужна версия 0.21 или новее.")]),
+            update("knowledgeBase", "База знаний", "books.vertical", "features", feature: .knowledgeBase, [
+                ("knowledge.meeting-index", .changed, "При повторном поиске After обновляет индекс изменённых встреч. После перезапуска приложение сверяет индекс с файлами.")]),
+            update("assistant", "Джарвис", "sparkle", "features", feature: .assistant, [
+                ("assistant.local-hybrid", .added, "Когда ответы и смысловой поиск работают локально, Джарвис ищет в материалах и по словам, и по смыслу. Без готового индекса остаётся поиск по словам.")])
         ])
     ]
 

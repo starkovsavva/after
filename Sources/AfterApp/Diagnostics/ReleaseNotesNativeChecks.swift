@@ -138,7 +138,7 @@ enum ReleaseNotesNativeChecks {
         next.configure(root: nextRoot, preview: false)
         next.considerStartup(hasMeetings: true)
         let nextIDs = Set(next.featureGroups.flatMap(\.updates).flatMap(\.changes).map(\.id))
-        try expect(ReleaseNotesCatalog.latestVersion == "0.20.0" && next.presentation == .whatsNew &&
+        try expect(next.presentation == .whatsNew &&
                    next.previousVersion == "0.19.0" && next.previousVersionIsExact &&
                    nextIDs == ["recording.track-integrity", "notes.background-save", "notes.reload-failure",
                                "knowledge.note-search", "queue.meeting-refresh"],
@@ -149,6 +149,21 @@ enum ReleaseNotesNativeChecks {
         again.considerStartup(hasMeetings: true)
         try expect(again.presentation == nil, "An accepted 0.20.0 release must not open twice")
         print("PASS: 0.19.0 to 0.20.0 shows current changes once")
+
+        let rows = GuidanceController(version: "0.21.0")
+        rows.configure(root: nextRoot, preview: false)
+        rows.considerStartup(hasMeetings: true)
+        let rowsIDs = Set(rows.featureGroups.flatMap(\.updates).flatMap(\.changes).map(\.id))
+        try expect(ReleaseNotesCatalog.latestVersion == "0.21.0" && rows.presentation == .whatsNew &&
+                   rows.previousVersion == "0.20.0" && rows.previousVersionIsExact &&
+                   rowsIDs == ["notes.row-storage", "knowledge.meeting-index", "assistant.local-hybrid"],
+                   "0.21.0 must describe the storage change, meeting index and hybrid search")
+        rows.complete()
+        let reopenRows = GuidanceController(version: "0.21.0")
+        reopenRows.configure(root: nextRoot, preview: false)
+        reopenRows.considerStartup(hasMeetings: true)
+        try expect(reopenRows.presentation == nil, "An accepted 0.21.0 upgrade must not open twice")
+        print("PASS: 0.20.0 to 0.21.0 shows current changes once")
 
         let root = try fixture("upgrade", ["introSeen": true, "knownVersion": "0.17.6.4", "lastLaunchedVersion": "0.17.6.4"])
         for (name, history) in [("empty-prior-guide", ["knownVersion": "0.17.6.4"]),
