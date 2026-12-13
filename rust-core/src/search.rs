@@ -18,6 +18,9 @@ use std::time::Duration;
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 const INDEX_VERSION: i64 = 5;
+const SOURCE_NAMES: [&str; 3] = ["meta.json", "transcript.json", "summary.json"];
+#[cfg(target_os = "macos")]
+mod monitor;
 const MAX_META: u64 = 1_048_576;
 const MAX_SUMMARY: u64 = 8 * 1_048_576;
 const MAX_TRANSCRIPT: u64 = 64 * 1_048_576;
@@ -28,6 +31,8 @@ const MAX_ROWS_PER_MEETING: usize = 100_000;
 thread_local! {
     static VISIBILITY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SYNC_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FULL_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static VISITED_MEETINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(unix)]
@@ -46,7 +51,7 @@ fn valid_id(id: &str) -> bool {
 }
 fn stamp(path: &Path) -> String { crate::platform_fs::stamp(path) }
 pub(crate) fn source_stamp(directory: &Path) -> String {
-    ["meta.json", "transcript.json", "summary.json"].iter().map(|name| format!("{name}:{}", stamp(&directory.join(name))))
+    SOURCE_NAMES.iter().map(|name| format!("{name}:{}", stamp(&directory.join(name))))
         .collect::<Vec<_>>().join("|")
 }
 fn snapshot(path: &Path, max_bytes: u64) -> Result<Option<Value>> {
@@ -243,7 +248,9 @@ fn initialize(connection: &Connection) -> Result<()> {
         start REAL, item_index INTEGER, card_id TEXT, fingerprint TEXT NOT NULL, excerpt_text TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS documents_meeting ON documents(meeting_id);
         CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(body, stems, tokenize='unicode61 remove_diacritics 2', prefix='2 3 4');")?;
-    connection.pragma_update(None, "user_version", INDEX_VERSION)?;
+    if version != INDEX_VERSION {
+        connection.pragma_update(None, "user_version", INDEX_VERSION)?;
+    }
     Ok(())
 }
 /// This database is disposable; source JSON is never part of recovery.
@@ -282,71 +289,144 @@ fn remove_meeting(connection: &Connection, id: &str) -> Result<()> {
     connection.execute("DELETE FROM sources WHERE meeting_id=?1", [id])?;
     Ok(())
 }
-fn sync(connection: &mut Connection, root: &Path, lexicon: &Lexicon) -> Result<Vec<String>> {
+struct IndexSync {
+    warnings: Vec<String>,
+    #[cfg(target_os = "macos")]
+    monitor: Option<monitor::Monitor>,
+}
+
+impl IndexSync {
+    fn publish(self) -> Result<()> {
+        // A discarded or failed query cannot acknowledge any invalidations.
+        #[cfg(target_os = "macos")]
+        if let Some(monitor) = self.monitor {
+            ensure!(monitor.publish(), "Библиотека изменилась. Повторите поиск.");
+        }
+        Ok(())
+    }
+}
+
+fn sync(connection: &mut Connection, root: &Path, lexicon: &Lexicon) -> Result<IndexSync> {
     #[cfg(all(test, unix))]
     SYNC_CALLS.with(|calls| calls.set(calls.get() + 1));
     let library = root.join("meetings");
     private_directory(&library)?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut seen = BTreeSet::new();
-    let mut warnings = Vec::new();
-    for entry in fs::read_dir(&library)? {
-        let Ok(entry) = entry else { continue };
-        let Some(id) = entry.file_name().to_str().map(str::to_owned) else { continue };
-        if !valid_id(&id) { continue; }
-        let Ok(kind) = entry.file_type() else { continue };
-        if !kind.is_dir() || kind.is_symlink() { continue; }
-        let directory = entry.path();
-        let before = source_stamp(&directory);
-        let previous: Option<(String,String)> = transaction.query_row("SELECT stamp,warnings FROM sources WHERE meeting_id=?1", [&id], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
-        if let Some((stamp, cached_warnings)) = previous {
-            if stamp == before {
-                seen.insert(id);
-                warnings.extend(serde_json::from_str::<Vec<String>>(&cached_warnings).unwrap_or_default());
-                continue;
+    #[cfg(target_os = "macos")]
+    let (mut monitor, dirty, mut warnings) = match monitor::Monitor::resume(&library) {
+        Some((mut monitor, dirty)) => {
+            let warnings = std::mem::take(&mut monitor.warnings);
+            (Some(monitor), Some(dirty), warnings)
+        }
+        None => (monitor::Monitor::start(&library), None, BTreeMap::new()),
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (dirty, mut warnings): (Option<BTreeSet<String>>, BTreeMap<String, Vec<String>>) =
+        (None, BTreeMap::new());
+    let full = dirty.is_none();
+    let ids = if let Some(ids) = dirty {
+        ids
+    } else {
+        #[cfg(all(test, unix))]
+        FULL_SCANS.with(|calls| calls.set(calls.get() + 1));
+        let mut ids = BTreeSet::new();
+        for entry in fs::read_dir(&library)? {
+            let entry = entry?;
+            let Some(id) = entry.file_name().to_str().map(str::to_owned) else { continue };
+            if valid_id(&id) && entry.file_type()?.is_dir() { ids.insert(id); }
+        }
+        ids
+    };
+    if !ids.is_empty() || full {
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if full {
+            let previous = tx.prepare("SELECT meeting_id FROM sources")?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for id in previous {
+                if !ids.contains(&id) { remove_meeting(&tx, &id)?; }
             }
         }
-        // Delete old rows even when replacement data is malformed or removed.
-        // No stale search result survives a failed reindex of this meeting.
-        remove_meeting(&transaction, &id)?;
-        let mut meeting_warnings = Vec::new();
-        let meta = optional_source(&directory, "meta.json", MAX_META, &mut meeting_warnings);
-        let valid_meta = meta.as_ref().filter(|meta| meta["id"].as_str() == Some(&id)
-            && meta["title"].as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= MAX_DOCUMENT)
-            && meta["createdAt"].as_f64().is_some_and(f64::is_finite));
-        let Some(meta) = valid_meta else {
-            warnings.push(format!("Встреча {id}: поиск пропустил некорректные метаданные."));
-            continue;
-        };
-        let transcript = optional_source(&directory, "transcript.json", MAX_TRANSCRIPT, &mut meeting_warnings);
-        let summary = optional_source(&directory, "summary.json", MAX_SUMMARY, &mut meeting_warnings);
-        let docs = documents(meta, transcript.as_ref(), summary.as_ref());
-        // An atomic source replacement during reading is retried next search.
-        // Do not publish a mixed snapshot from different transcript generations.
-        if before != source_stamp(&directory) {
-            warnings.push(format!("Встреча {id} обновляется. Повторите поиск через мгновение."));
-            continue;
+        for id in ids {
+            #[cfg(all(test, unix))]
+            VISITED_MEETINGS.with(|calls| calls.set(calls.get() + 1));
+            let directory = library.join(&id);
+            warnings.remove(&id);
+            if !fs::symlink_metadata(&directory).is_ok_and(|info| info.is_dir()) {
+                remove_meeting(&tx, &id)?;
+                #[cfg(target_os = "macos")]
+                { monitor = None; }
+                continue;
+            }
+            // Subscribe before checking stamps. Any subsequent change either
+            // invalidates this query or remains queued for the next one.
+            #[cfg(target_os = "macos")]
+            if monitor.as_mut().is_some_and(|watch| !watch.track(&id, &directory)) {
+                monitor = None;
+                // A failed subscription may indicate a directory swap.
+                ensure!(fs::symlink_metadata(&directory).is_ok_and(|info| info.is_dir()),
+                    "Библиотека изменилась. Повторите поиск.");
+            }
+            let messages = sync_meeting(&tx, &directory, &id, lexicon)?;
+            if !messages.is_empty() { warnings.insert(id, messages); }
         }
-        let fingerprint = format!("{:x}", Sha256::digest(before.as_bytes()));
-        for doc in docs {
-            let excerpt_text = doc.search_text.as_deref().unwrap_or(&doc.text);
-            let (body, stems) = lexicon.columns(excerpt_text);
-            transaction.execute("INSERT INTO documents(key,meeting_id,title,created_at,kind,text,refs,start,item_index,card_id,fingerprint,excerpt_text) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-                params![format!("{id}:{}",doc.key), id, meta["title"].as_str().unwrap(), meta["createdAt"].as_f64().unwrap(), doc.kind, doc.text,
-                    serde_json::to_string(&doc.refs)?, doc.start, doc.item_index.map(|i|i as i64), doc.card_id, fingerprint, excerpt_text])?;
-            let rowid = transaction.last_insert_rowid();
-            transaction.execute("INSERT INTO documents_fts(rowid,body,stems) VALUES(?1,?2,?3)", params![rowid,body,stems])?;
-        }
-        transaction.execute("INSERT INTO sources(meeting_id,stamp,warnings,library_kind,meeting_status) VALUES(?1,?2,?3,?4,?5)",
-            params![id,before,serde_json::to_string(&meeting_warnings)?,meta["libraryKind"].as_str().unwrap_or(""),meta["status"].as_str().unwrap_or("")])?;
-        seen.insert(id);
-        warnings.extend(meeting_warnings);
+        tx.commit()?;
     }
-    let old: Vec<String> = transaction.prepare("SELECT meeting_id FROM sources")?.query_map([],|row|row.get(0))?.collect::<rusqlite::Result<_>>()?;
-    for id in old { if !seen.contains(&id) { remove_meeting(&transaction,&id)?; } }
-    transaction.commit()?;
-    warnings.truncate(50);
-    Ok(warnings)
+    let messages = warnings.values().flatten().take(50).cloned().collect();
+    #[cfg(target_os = "macos")]
+    if let Some(watch) = &mut monitor {
+        ensure!(watch.committed(), "Библиотека изменилась. Повторите поиск.");
+        watch.warnings = warnings;
+    }
+    Ok(IndexSync {
+        warnings: messages,
+        #[cfg(target_os = "macos")]
+        monitor,
+    })
+}
+
+fn sync_meeting(transaction: &Connection, directory: &Path, id: &str, lexicon: &Lexicon) -> Result<Vec<String>> {
+    let before = source_stamp(directory);
+    let previous: Option<(String, String)> = transaction
+        .query_row("SELECT stamp,warnings FROM sources WHERE meeting_id=?1", [id],
+            |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+    if let Some((stamp, cached_warnings)) = previous {
+        if stamp == before {
+            return Ok(serde_json::from_str(&cached_warnings).unwrap_or_default());
+        }
+    }
+    // Delete old rows even when replacement data is malformed or removed.
+    remove_meeting(transaction, id)?;
+    let mut meeting_warnings = Vec::new();
+    let meta = optional_source(directory, "meta.json", MAX_META, &mut meeting_warnings);
+    let valid_meta = meta.as_ref().filter(|meta| meta["id"].as_str() == Some(id)
+        && meta["title"].as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= MAX_DOCUMENT)
+        && meta["createdAt"].as_f64().is_some_and(f64::is_finite));
+    let Some(meta) = valid_meta else {
+        return Ok(vec![format!("Встреча {id}: поиск пропустил некорректные метаданные.")]);
+    };
+    let transcript = optional_source(directory, "transcript.json", MAX_TRANSCRIPT, &mut meeting_warnings);
+    let summary = optional_source(directory, "summary.json", MAX_SUMMARY, &mut meeting_warnings);
+    let docs = documents(meta, transcript.as_ref(), summary.as_ref());
+    if before != source_stamp(directory) {
+        return Ok(vec![format!("Встреча {id} обновляется. Повторите поиск через мгновение.")]);
+    }
+    let fingerprint = format!("{:x}", Sha256::digest(before.as_bytes()));
+    let mut insert = transaction.prepare_cached(
+        "INSERT INTO documents(key,meeting_id,title,created_at,kind,text,refs,start,item_index,card_id,fingerprint,excerpt_text)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)")?;
+    let mut fts = transaction.prepare_cached(
+        "INSERT INTO documents_fts(rowid,body,stems) VALUES(?1,?2,?3)")?;
+    for doc in docs {
+        let excerpt_text = doc.search_text.as_deref().unwrap_or(&doc.text);
+        let (body, stems) = lexicon.columns(excerpt_text);
+        insert.execute(params![format!("{id}:{}",doc.key), id, meta["title"].as_str().unwrap(),
+            meta["createdAt"].as_f64().unwrap(), doc.kind, doc.text, serde_json::to_string(&doc.refs)?,
+            doc.start, doc.item_index.map(|i|i as i64), doc.card_id, fingerprint, excerpt_text])?;
+        fts.execute(params![transaction.last_insert_rowid(), body, stems])?;
+    }
+    transaction.execute("INSERT INTO sources(meeting_id,stamp,warnings,library_kind,meeting_status) VALUES(?1,?2,?3,?4,?5)",
+        params![id,before,serde_json::to_string(&meeting_warnings)?,meta["libraryKind"].as_str().unwrap_or(""),meta["status"].as_str().unwrap_or("")])?;
+    Ok(meeting_warnings)
 }
 fn excerpt(text: &str, terms: &[String], lexicon: &Lexicon) -> String {
     let plain = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -627,7 +707,8 @@ fn search_batch_scoped(
         if fs::symlink_metadata(&sidecar).is_ok() { drop(regular_private(&sidecar)?); }
     }
     let (mut connection,rebuilt) = open_index(&database)?;
-    warnings.extend(sync(&mut connection,root,&lexicon)?);
+    let mut synced = sync(&mut connection,root,&lexicon)?;
+    warnings.append(&mut synced.warnings);
     if rebuilt { warnings.push("Повреждённый индекс поиска восстановлен по исходным заметкам и встречам.".into()); }
     let transaction = connection.transaction()?;
     profile_visibility(&transaction, &profiles)?;
@@ -644,8 +725,29 @@ fn search_batch_scoped(
         Ok(result(hits, total, warnings.clone()))
     }).collect::<Result<Vec<_>>>()?;
     transaction.commit()?;
+    check_result_stamps(root, &results)?;
     profiles.check(root)?;
+    synced.publish()?;
     Ok(results)
+}
+
+// Only returned sources need this last independent check. A missed watch,
+// replacement during ranking, or unsupported filesystem must never authorize
+// a stale citation. On failure the monitor is dropped before releasing the lock.
+fn check_result_stamps(root: &Path, results: &[Value]) -> Result<()> {
+    let mut checked = HashSet::new();
+    for hit in results.iter().filter_map(|v| v["hits"].as_array()).flatten() {
+        if hit["kind"] == "manual" { continue; }
+        let id = hit["meetingID"].as_str().filter(|id| valid_id(id))
+            .context("Некорректный идентификатор встречи")?;
+        let fingerprint = hit["sourceFingerprint"].as_str().unwrap_or_default();
+        if !checked.insert((id, fingerprint)) { continue; }
+        let directory = root.join("meetings").join(id);
+        ensure!(fs::symlink_metadata(&directory).is_ok_and(|info| info.is_dir())
+            && format!("{:x}", Sha256::digest(source_stamp(&directory).as_bytes())) == fingerprint,
+            "Библиотека изменилась. Повторите поиск.");
+    }
+    Ok(())
 }
 
 fn profile_visibility(connection: &Connection, profiles: &SearchProfiles) -> Result<()> {
@@ -703,7 +805,8 @@ pub(crate) fn embedding_corpus(root: &Path) -> Result<Vec<Value>> {
     let lock=regular_private(&folder.join(".index.lock"))?; lock.lock()?;
     let database=folder.join("index.sqlite"); drop(regular_private(&database)?);
     for suffix in ["-journal","-wal","-shm"] { let p=folder.join(format!("index.sqlite{suffix}")); if fs::symlink_metadata(&p).is_ok() { drop(regular_private(&p)?); } }
-    let (mut db,_)=open_index(&database)?; sync(&mut db,root,&Lexicon::new())?;
+    let (mut db,_)=open_index(&database)?;
+    let synced = sync(&mut db,root,&Lexicon::new())?;
     let profiles = SearchProfiles::load(root, false, &mut Vec::new())?;
     profile_visibility(&db, &profiles)?;
     let filter = "EXISTS (SELECT 1 FROM profile_visibility p WHERE p.meeting_id=documents.meeting_id AND p.semantic=1 AND (p.cards=1 OR (kind<>'card' AND NOT EXISTS (SELECT 1 FROM sources s WHERE s.meeting_id=documents.meeting_id AND s.library_kind='cards'))))";
@@ -715,6 +818,7 @@ pub(crate) fn embedding_corpus(root: &Path) -> Result<Vec<Value>> {
     })?;
     let results = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     profiles.check(root)?;
+    synced.publish()?;
     Ok(results)
 }
 
@@ -750,6 +854,159 @@ mod tests {
     }
     fn transcript(dir:&Path, content:&str) {
         atomic_json(&dir.join("transcript.json"),&json!({"segments":[{"id":7,"start":12.5,"end":19.0,"text":content}]})).unwrap();
+    }
+    #[cfg(target_os = "macos")]
+    fn scan_cost(root: &Path, term: &str, expected: usize) -> (usize, usize) {
+        let full = FULL_SCANS.with(std::cell::Cell::get);
+        let visited = VISITED_MEETINGS.with(std::cell::Cell::get);
+        let result = search(root, term, "all", 10).unwrap();
+        assert_eq!(result["total"], expected, "{result}");
+        (FULL_SCANS.with(std::cell::Cell::get) - full, VISITED_MEETINGS.with(std::cell::Cell::get) - visited)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_incremental_search_reopens_replaced_files_and_observes_external_writes() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = enabled_root();
+        let root = temp.path();
+        for i in 0..6 {
+            let dir = meeting(root, &format!("m{i}"), "Orchid");
+            transcript(&dir, "Initial segment");
+        }
+        let dir = root.join("meetings/m3");
+        assert_eq!(scan_cost(root, "initial", 6), (1, 6));
+        assert_eq!(scan_cost(root, "initial", 6), (0, 0));
+        transcript(&dir, "Atomic replacement");
+        assert_eq!(scan_cost(root, "initial", 5), (0, 1));
+        assert_eq!(scan_cost(root, "atomic", 1), (0, 0));
+        let transcript_file = dir.join("transcript.json");
+        let inode = fs::metadata(&transcript_file).unwrap().ino();
+        let updated = root.join("updated.json");
+        atomic_json(&updated, &json!({"segments":[{"id":7,"start":1,"end":2,"text":"External edit"}]})).unwrap();
+        assert!(std::process::Command::new("/usr/bin/tee").arg(&transcript_file)
+            .stdin(File::open(&updated).unwrap()).stdout(std::process::Stdio::null())
+            .status().unwrap().success());
+        assert_eq!(fs::metadata(&transcript_file).unwrap().ino(), inode);
+        assert_eq!(scan_cost(root, "external", 1), (0, 1));
+        assert_eq!(scan_cost(root, "atomic", 0), (0, 0));
+        atomic_json(&dir.join("summary.json"), &json!({"overview":"Corrected summary"})).unwrap();
+        assert_eq!(scan_cost(root, "corrected", 1), (0, 1));
+        fs::remove_file(dir.join("summary.json")).unwrap();
+        assert_eq!(scan_cost(root, "corrected", 0), (0, 1));
+        fs::write(&transcript_file, b"{bad").unwrap();
+        let damaged = search(root, "external", "all", 1).unwrap();
+        assert_eq!(damaged["total"], 0);
+        assert!(!damaged["warnings"].as_array().unwrap().is_empty());
+        assert_eq!(damaged, search(root, "external", "all", 1).unwrap());
+        transcript(&dir, "Restored segment");
+        assert_eq!(scan_cost(root, "restored", 1), (0, 1));
+        assert_eq!(scan_cost(root, "restored", 1), (0, 0));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_membership_changes_and_lost_watch_force_reconciliation() {
+        let temp = enabled_root();
+        let root = temp.path();
+        let original = meeting(root, "original", "Orchid");
+        assert_eq!(scan_cost(root, "orchid", 1), (1, 1));
+        let second = meeting(root, "second", "Orchid");
+        assert_eq!(scan_cost(root, "orchid", 2), (1, 2));
+        let trash = root.join("trash-fixture");
+        fs::rename(&original, &trash).unwrap();
+        assert_eq!(scan_cost(root, "orchid", 1), (1, 1));
+        fs::rename(&trash, &original).unwrap();
+        assert_eq!(scan_cost(root, "orchid", 2), (1, 2));
+        fs::remove_dir_all(&second).unwrap();
+        assert_eq!(scan_cost(root, "orchid", 1), (1, 1));
+        assert_eq!(scan_cost(root, "orchid", 1), (0, 0));
+        let (watch, _) = monitor::Monitor::resume(&root.join("meetings")).unwrap();
+        transcript(&original, "Modified after query started");
+        assert!(!watch.publish(), "an event during a query must invalidate publication");
+        assert_eq!(scan_cost(root, "modified", 1), (1, 1));
+        drop(monitor::Monitor::resume(&root.join("meetings")).unwrap());
+        transcript(&original, "Missed event");
+        assert_eq!(scan_cost(root, "missed", 1), (1, 1));
+        fs::remove_file(root.join("cache/search/index.sqlite")).unwrap();
+        assert_eq!(scan_cost(root, "missed", 1), (1, 1));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_warm_index_skips_covered_directories_on_the_same_fixture() {
+        let temp = enabled_root();
+        let root = temp.path();
+        for i in 0..128 {
+            meeting(root, &format!("m{i}"), if i == 0 { "Orchid" } else { "Other" });
+        }
+        assert_eq!(scan_cost(root, "orchid", 1), (1, 128));
+        // Same durable index. Discard only the process-local event queue to
+        // simulate cold startup. Timing is diagnostic; counts are the contract.
+        drop(monitor::Monitor::resume(&root.join("meetings")).unwrap());
+        let start = std::time::Instant::now();
+        let cold = scan_cost(root, "orchid", 1);
+        let cold_time = start.elapsed();
+        let start = std::time::Instant::now();
+        let warm = scan_cost(root, "orchid", 1);
+        let warm_time = start.elapsed();
+        assert_eq!(cold, (1, 128));
+        assert_eq!(warm.0, 0);
+        assert!(warm.1 < 128, "the covered subset must not be rescanned");
+        eprintln!("128 meetings, one result. Index reconciliation visits/time, cold: {}/{cold_time:?}, warm: {}/{warm_time:?}", cold.1, warm.1);
+        assert_eq!(scan_cost(root, "orchid", 1), warm);
+    }
+
+    #[test]
+    fn returned_hits_reject_stale_files_even_without_a_monitor() {
+        let temp = enabled_root();
+        let root = temp.path();
+        let dir = meeting(root, "one", "Orchid");
+        let results = vec![search(root, "orchid", "all", 1).unwrap()];
+        check_result_stamps(root, &results).unwrap();
+        transcript(&dir, "Modified after ranking");
+        assert!(check_result_stamps(root, &results).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_descriptor_budget_checks_uncovered_meetings_on_every_search() {
+        let temp = enabled_root();
+        let root = temp.path();
+        let a = meeting(root, "a", "Orchid");
+        let b = meeting(root, "b", "Orchid");
+        assert_eq!(scan_cost(root, "orchid", 2), (1, 2));
+        let (mut watch, _) = monitor::Monitor::resume(&root.join("meetings")).unwrap();
+        watch.cap_for_test(4);
+        assert!(watch.publish());
+        transcript(&a, "Revised");
+        transcript(&b, "Revised");
+        assert_eq!(scan_cost(root, "revised", 2), (0, 2));
+        assert_eq!(scan_cost(root, "revised", 2), (0, 1));
+        transcript(&a, "Notified");
+        assert_eq!(scan_cost(root, "notified", 1), (0, 1));
+        fs::remove_file(b.join("transcript.json")).unwrap();
+        assert_eq!(scan_cost(root, "revised", 0), (0, 2));
+    }
+
+    #[test]
+    fn failed_reindex_cannot_acknowledge_changes_or_publish_partial_rows() {
+        let temp = enabled_root();
+        let root = temp.path();
+        let dir = meeting(root, "one", "Orchid");
+        transcript(&dir, "Initial");
+        assert_eq!(search(root, "initial", "all", 10).unwrap()["total"], 1);
+        let db = Connection::open(root.join("cache/search/index.sqlite")).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_update BEFORE INSERT ON documents
+            WHEN NEW.text='Interrupted' BEGIN SELECT RAISE(ABORT,'interrupted'); END").unwrap();
+        assert_eq!(search(root, "initial", "all", 10).unwrap()["total"], 1);
+        transcript(&dir, "Interrupted");
+        assert!(search(root, "interrupted", "all", 10).is_err());
+        let old: i64 = db.query_row("SELECT COUNT(*) FROM documents WHERE text='Initial'", [], |r| r.get(0)).unwrap();
+        assert_eq!(old, 1, "failed deletion and insertion must roll back together");
+        transcript(&dir, "Recovered");
+        assert_eq!(search(root, "recovered", "all", 10).unwrap()["total"], 1);
+        assert_eq!(search(root, "initial", "all", 10).unwrap()["total"], 0);
     }
     #[test]
     fn first_mixed_search_indexes_the_recovered_summary() {
