@@ -100,6 +100,7 @@ final class AppStore: ObservableObject {
     @Published var settingsSection = "general"
     @Published var integrationSettingsSection = "trackers"
     @Published var showingRecord = false
+    @Published var pendingMeetingImport: MeetingImportRequest?
     @Published var showingCaptureDrafts = false
     var recoveryCaptureDraftKey = "inbox"
     @Published var showingSearch = false
@@ -153,7 +154,7 @@ final class AppStore: ObservableObject {
     @Published var stoppingRecording = false
     @Published var finalizingMeetingIDs: Set<String> = []
     var processAfterRecording = true
-    var recordingFolderFailures: Set<String> = []
+    var recordingDestinationFailures: Set<String> = []
     @Published var recordingDate: Date?
 
     let root: URL
@@ -609,17 +610,26 @@ final class AppStore: ObservableObject {
         panel.message = L("Добавьте запись встречи на русском или английском")
         if panel.runModal() == .OK, let url = panel.url { importFile(url) }
     }
-    func importFile(_ source: URL) {
+    func importFile(_ source: URL, destination: RecordingDestination? = nil) {
         guard !isTerminating else { return }
         guard !busy, !startingRecording else { error = L("Дождитесь сохранения файла или завершения настройки компонентов."); return }
+        guard pendingMeetingImport == nil else { error = L("Сначала завершите импорт выбранной записи."); return }
         let ext = source.pathExtension.lowercased()
         guard ["mp4", "mov", "m4a", "mp3", "wav", "aiff", "aif", "caf", "flac", "ogg", "webm", "mkv", "aac"].contains(ext) else {
             error = L("Добавьте аудио или видео: MP4, MOV, M4A, MP3, WAV, FLAC или WebM."); return
         }
+        // The file panel, Finder and drag-and-drop all arrive here. No copy,
+        // workspace edit or busy state until the optional choice is confirmed.
+        if destination == nil, !notes.workspace.meetingSeries.isEmpty {
+            pendingMeetingImport = MeetingImportRequest(source: source, folderID: folderSelection)
+            return
+        }
+        let destination = destination ?? RecordingDestination(folderID: folderSelection)
+        guard validateSeriesChoice(destination) else { return }
         canCancelJob = false
         busy = true; progress = -1; progressText = L("Сохраняю запись…"); error = nil
         let focus = ""
-        let destinationFolderID = folderSelection
+        let destinationFolderID = destination.folderID
         let root = self.root
         Task {
             do {
@@ -637,7 +647,9 @@ final class AppStore: ObservableObject {
                 folderSelection = notes.context(for: meeting.id).folderID; libraryFilter = ""
                 reloadLibrary(); librarySection = "meetings"; selection = meeting.id; tab = "transcript"; loadSelection()
                 guard assigned else { error = L("Запись сохранена без папки. Выберите папку перед обработкой."); return }
+                guard applyInitialSeries(destination, to: meeting.id) else { return }
                 applyDefaultNoteTemplate(to: meeting.id)
+                guard !isTerminating else { return }
                 if runtimeReady { await processMeeting(meeting.id) }
                 else { notice = L("Запись сохранена. Установите модели один раз, чтобы начать распознавание."); showingSettings = true }
             } catch { busy = false; self.error = error.localizedDescription }
@@ -825,12 +837,13 @@ final class AppStore: ObservableObject {
         else { self.error = error.localizedDescription }
     }
     func processMeeting(_ id: String) async {
-        guard !isMeetingMediaProtected(id), !confirmingCloudSpeech, !jobs.contains(objectID: id, kinds: ["transcribe"]) else { return }
+        guard !isMeetingMediaProtected(id), !confirmingCloudSpeech, !jobs.contains(objectID: id, kinds: ["transcribe", "diarize"]) else { return }
         guard confirmCloudTranscription(id) else { return }
+        let arguments: [String]
+        do { arguments = try transcriptionArguments(for: id) }
+        catch { self.error = error.localizedDescription; return }
         updateMeeting(id) { $0.status = "processing"; $0.error = nil }
         do {
-            var arguments = ["--speakers", String(settings.speakerCount)]
-            if !settings.diarization { arguments.append("--no-diarization") }
             try await worker("transcribe", id: id, extra: arguments)
             if let fresh: Meeting = read(meetingDirectory(id).appendingPathComponent("meta.json")),
                let index = meetings.firstIndex(where: { $0.id == id }) { meetings[index] = fresh }
@@ -865,7 +878,8 @@ final class AppStore: ObservableObject {
         }
     }
     func rediarizeMeeting(_ id: String, speakers: Int) async {
-        guard runtimeReady, (0...100).contains(speakers), !jobs.contains(objectID: id, kinds: ["diarize"]) else { return }
+        guard runtimeReady, (0...100).contains(speakers), !isMeetingMediaProtected(id),
+              !jobs.contains(objectID: id, kinds: ["transcribe", "diarize"]) else { return }
         do {
             try await worker("diarize", id: id, extra: ["--speakers", String(speakers)])
             reloadLibrary(); refreshResults(id)
@@ -1189,10 +1203,14 @@ final class AppStore: ObservableObject {
         }
     }
     func applyDefaultNoteTemplate(to id: String) {
+        // Initial folder and series assignments may already have created a
+        // context. Preserve its revision, destination and participants.
+        var context = notes.context(for: id)
         guard !settings.defaultTemplateID.isEmpty,
-              notes.context(for: id).revision == 0,
+              context.templateID == nil,
               let template = notes.templates.first(where: { $0.id == settings.defaultTemplateID }) else { return }
-        guard notes.saveContext(MeetingContext(meetingID: id, templateID: template.id)) else { return }
+        context.templateID = template.id
+        guard notes.saveContext(context) else { return }
         if !template.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { _ = notes.capture(text: template.body, meetingID: id) }
         if !template.focus.isEmpty { updateMeeting(id) { $0.focus = template.focus } }
     }

@@ -112,11 +112,9 @@ pub fn assign_meeting(
         );
         let context = MeetingContext {
             meeting_id: meeting_id.into(),
-            project: String::new(),
-            person: String::new(),
-            template_id: None,
             folder_id: folder_id.map(str::to_owned),
             revision: 1,
+            ..Default::default()
         };
         data.contexts.push(context.clone());
         context

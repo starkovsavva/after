@@ -129,32 +129,67 @@ public struct NoteTemplate: Codable, Identifiable, Hashable {
         self.id = id; self.name = name; self.body = body; self.focus = focus; self.revision = revision
     }
 }
+public struct MeetingSeries: Codable, Identifiable, Hashable, Sendable {
+    public var id: String
+    public var name: String
+    public var project: String
+    public var person: String
+    public var speakerCount: Int
+    public var revision: Int
+
+    public init(id: String = UUID().uuidString.lowercased(), name: String, project: String = "",
+                person: String = "", speakerCount: Int, revision: Int = 0) {
+        self.id = id
+        self.name = name
+        self.project = project
+        self.person = person
+        self.speakerCount = speakerCount
+        self.revision = revision
+    }
+}
+
 public struct MeetingContext: Codable, Identifiable, Hashable {
     public var meetingID: String
     public var project: String
     public var folderID: String?
     public var person: String
     public var templateID: String?
+    public var seriesID: String?
+    /// nil inherits the selected series (or the global setting). Zero explicitly requests automatic detection.
+    public var speakerCount: Int?
     public var revision: Int
     public var id: String { meetingID }
     public init(meetingID: String, folderID: String? = nil, project: String = "", person: String = "", templateID: String? = nil, revision: Int = 0) {
         self.meetingID = meetingID; self.folderID = folderID; self.project = project; self.person = person; self.templateID = templateID; self.revision = revision
     }
 }
+public struct MeetingSpeakerPlan: Decodable, Equatable {
+    public var context: MeetingContext
+    public var series: MeetingSeries?
+    public init(context: MeetingContext, series: MeetingSeries?) {
+        self.context = context
+        self.series = series
+    }
+    public func count(default global: Int) -> Int {
+        context.speakerCount ?? (context.seriesID == series?.id ? series?.speakerCount : nil) ?? global
+    }
+}
 public struct NotesWorkspace: Codable, Equatable {
     public var notes: [CapturedNote]
     public var templates: [NoteTemplate]
     public var contexts: [MeetingContext]
+    public var meetingSeries: [MeetingSeries] = []
     public var folders: [LibraryFolder]
     public init(notes: [CapturedNote] = [], templates: [NoteTemplate] = [], contexts: [MeetingContext] = [], folders: [LibraryFolder] = []) {
         self.notes = notes; self.templates = templates; self.contexts = contexts; self.folders = folders
     }
-    private enum CodingKeys: String, CodingKey { case notes, templates, contexts, folders }
+    private enum CodingKeys: String, CodingKey { case notes, templates, contexts, folders, meetingSeries }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         notes = try c.decodeIfPresent([CapturedNote].self, forKey: .notes) ?? []
         templates = try c.decodeIfPresent([NoteTemplate].self, forKey: .templates) ?? []
         contexts = try c.decodeIfPresent([MeetingContext].self, forKey: .contexts) ?? []
+        meetingSeries = try c.decodeIfPresent([MeetingSeries].self, forKey: .meetingSeries) ?? []
         folders = try c.decodeIfPresent([LibraryFolder].self, forKey: .folders) ?? []
     }
 }

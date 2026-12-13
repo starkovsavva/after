@@ -123,6 +123,7 @@ pub fn request(value: &Value) -> Result<Value> {
             let origin = summary_copy_origin(&root, &note);
             Ok(serde_json::to_value(notes::save_note_with_origin(&root, note, origin)?)?)
         }
+        "speaker-plan-resolve" | "speaker-plan-save" | "series-save" | "series-delete" => notes::dispatch(&root, value),
         command if ["notes-list", "note-save", "note-save-copy", "note-delete", "note-trash", "note-restore", "context-save", "template-save", "template-delete", "note-attach", "attachment-path", "attachment-remove", "attachment-text", "notes-search", "notes-tasks", "notes-task-complete", "notes-brief", "note-search-validate", "note-expansion-validate", "note-expansion-valid"].contains(&command) => notes::dispatch(&root, value),
         "voice-plan" | "voice-inspect" | "voice-choose" | "voice-apply" | "voice-undo" | "voice-recover" | "task-update" | "task-materialize" | "task-append" => voice::dispatch(&root, value),
         command if command.starts_with("task-") => task_workspace::dispatch(&root, value),

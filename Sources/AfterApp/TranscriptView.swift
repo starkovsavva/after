@@ -5,9 +5,8 @@ import SwiftUI
 
 struct TranscriptView: View {
     @EnvironmentObject private var store: AppStore
-    @State private var speaker: String?
-    @State private var name = ""
-    @State private var showingSpeakers = false
+    @State private var speakerReview: SpeakerReviewTarget?
+    @State private var speakerCount = 0
     @State private var editingSegment: SegmentEditTarget?
     @State private var transcriptCopied = ProcessInfo.processInfo.arguments.contains("--preview") && ProcessInfo.processInfo.arguments.contains("--preview-copied")
     private var segments: [Segment] {
@@ -21,10 +20,13 @@ struct TranscriptView: View {
                     TextField(L("Поиск по словам встречи"), text: $store.transcriptSearch).textFieldStyle(.plain)
                     Text(LF("Реплик: {0}", arguments: [String(describing: (segments.count))])).foregroundStyle(.secondary).monospacedDigit()
                 }.afterSearchFieldSurface()
-                Button { showingSpeakers = true } label: {
-                    Label(LF("Собеседники: {0}", arguments: [String(describing: (Set((store.transcript?.segments ?? []).map(\.speaker).filter { $0 != "unknown" }).count))]), systemImage: "person.2")
-                }.buttonStyle(AfterSoftButtonStyle()).disabled(store.busy || store.isRecording)
-                    .help(L("Указать точное число участников и пересчитать голоса без повторного распознавания"))
+                Button {
+                    if let id = store.selection { speakerReview = SpeakerReviewTarget(id: id) }
+                } label: {
+                    Label(LF("Собеседники: {0}", arguments: [String(speakerCount)]), systemImage: "person.2")
+                }.buttonStyle(AfterSoftButtonStyle()).disabled(!store.canEditSpeakers(for: store.selection))
+                    .help(L("Переименовать собеседников или уточнить число участников"))
+                    .accessibilityIdentifier("transcript.speakers")
                 Button {
                     if store.copyTranscriptMarkdown() { transcriptCopied = true }
                 } label: {
@@ -51,15 +53,12 @@ struct TranscriptView: View {
                                 }.buttonStyle(.plain).padding(.top, 3)
                                 VStack(alignment: .leading, spacing: 8) {
                                     HStack {
-                                        Button {
-                                            speaker = segment.speaker; name = store.selected?.speakerName(segment.speaker) ?? ""
-                                        } label: {
+                                        SpeakerRenameButton(speaker: segment.speaker) {
                                             HStack(spacing: 7) {
-                                                Circle().fill(speakerColor(segment.speaker)).frame(width: 7, height: 7)
-                                                Text(store.selected?.speakerName(segment.speaker) ?? segment.speaker).font(AppTypography.controlStrong)
+                                                SpeakerLabel(speaker: segment.speaker, meeting: store.selected)
                                                 Image(systemName: "pencil").font(.system(size: 9)).foregroundStyle(.secondary)
                                             }
-                                        }.buttonStyle(.plain).help(L("Переименовать собеседника")).disabled(store.busy || store.isRecording)
+                                        }.buttonStyle(.plain).accessibilityIdentifier("transcript.rename.\(segment.id)")
                                         if segment.overlap { Text(L("Голоса пересекаются")).font(AppTypography.caption).foregroundStyle(Ink.warning) }
                                     }
                                     Text(segment.text).font(AppTypography.body).lineSpacing(6).textSelection(.enabled)
@@ -85,17 +84,19 @@ struct TranscriptView: View {
             guard transcriptCopied, !(ProcessInfo.processInfo.arguments.contains("--preview") && ProcessInfo.processInfo.arguments.contains("--preview-copied")) else { return }
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
             transcriptCopied = false
-        }.onChange(of: store.selection) { _, _ in transcriptCopied = false }
+        }.onChange(of: store.selection) { _, _ in
+            transcriptCopied = false
+            speakerReview = nil
+        }
+        .onChange(of: store.transcriptRevision, initial: true) { _, _ in
+            speakerCount = Set((store.transcript?.segments ?? []).lazy.map(\.speaker).filter { $0 != "unknown" }).count
+        }
         .sheet(item: $editingSegment) { target in
             TranscriptSegmentEditor(meetingID: target.meetingID, segmentID: target.segmentID).environmentObject(store)
         }
-        .sheet(isPresented: $showingSpeakers) {
-            if let id = store.selection { SpeakerReviewView(meetingID: id).environmentObject(store) }
-        }.alert(L("Имя собеседника"), isPresented: Binding(get: { speaker != nil }, set: { if !$0 { speaker = nil } })) {
-            TextField(L("Имя"), text: $name)
-            Button(L("Сохранить")) { if let speaker { store.renameSpeaker(speaker, name: name) }; speaker = nil }
-            Button(L("Отмена"), role: .cancel) { speaker = nil }
-        } message: { Text(L("Имя изменится во всех репликах этого собеседника. Метки голосов определены автоматически и могут ошибаться.")) }
+        .sheet(item: $speakerReview) { target in
+            SpeakerReviewView(meetingID: target.id).environmentObject(store)
+        }
     }
     private func scrollToTarget(_ proxy: ScrollViewProxy) {
         guard let target = store.navigationTarget, target.meetingID == store.selection, target.kind == "transcript", let id = target.segmentID else { return }
@@ -105,12 +106,7 @@ struct TranscriptView: View {
         (store.navigationTarget?.meetingID == store.selection && store.navigationTarget?.kind == "transcript" && store.navigationTarget?.segmentID == s.id) ||
         (store.playbackTime >= s.start && store.playbackTime < s.end)
     }
-    private func speakerColor(_ key: String) -> Color {
-        if key == "self" { return Ink.green }
-        if key == "unknown" { return .gray }
-        let value = Int(key.replacingOccurrences(of: "speaker_", with: "")) ?? 0
-        return [Ink.accent, Ink.green, .orange, .pink, .cyan][abs(value % 5)]
-    }
 }
 
+private struct SpeakerReviewTarget: Identifiable { let id: String }
 private struct SegmentEditTarget: Identifiable { let id = UUID(); let meetingID: String; let segmentID: Int }

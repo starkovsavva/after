@@ -253,6 +253,19 @@ struct CoreChecks {
         var context = MeetingContext(meetingID: meeting.id); context.folderID = folder.id
         let contextRoundtrip = try JSONDecoder().decode(MeetingContext.self, from: JSONEncoder().encode(context))
         expect(contextRoundtrip.folderID == folder.id, "meeting membership uses stable folder ID")
+        let earlier = try JSONDecoder().decode(MeetingContext.self, from: Data(#"{"meetingID":"a","person":"A","project":"E","revision":1}"#.utf8))
+        var plan = MeetingSpeakerPlan(context: earlier, series: nil)
+        expect(legacyWorkspace.meetingSeries.isEmpty && plan.count(default: 6) == 6, "older contexts inherit the global default")
+        let lessons = MeetingSeries(name: "English", person: "A", speakerCount: 2)
+        plan.series = lessons
+        expect(plan.count(default: 6) == 6, "equal person labels do not imply membership")
+        plan.context.seriesID = lessons.id
+        expect(plan.count(default: 6) == 2, "a selected series includes the local speaker")
+        plan.context.speakerCount = 3
+        expect(plan.count(default: 6) == 3 && plan.series?.speakerCount == 2, "one guest cannot change the next lesson")
+        plan.context.speakerCount = 0
+        let auto = try JSONDecoder().decode(MeetingContext.self, from: JSONEncoder().encode(plan.context))
+        expect(MeetingSpeakerPlan(context: auto, series: lessons).count(default: 6) == 0, "explicit auto survives encoding")
         var folderNote = CapturedNote(text: "Lesson notes"); folderNote.folderID = folder.id
         let noteRoundtrip = try JSONDecoder().decode(CapturedNote.self, from: JSONEncoder().encode(folderNote))
         expect(noteRoundtrip.folderID == folder.id, "independent note folder identity survives storage")

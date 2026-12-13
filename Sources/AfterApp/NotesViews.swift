@@ -633,7 +633,7 @@ struct NotesMessage: View {
         }
     }
 }
-private struct NotesEmpty: View {
+struct NotesEmpty: View {
     let title: String
     let text: String
     let icon: String
@@ -707,14 +707,13 @@ struct NotesContextsView: View {
     @ObservedObject var notes: NotesStore
     @State private var selected = ""
     @State private var mode = "project"
-    @State private var query = ""
+    @State private var planning: Meeting?
     @State private var assigning = false
     @State private var editingContext: Meeting?
     @StateObject private var briefs = ContextBriefStore()
     private var index: ContextLibraryIndex { ContextLibraryIndex(meetings: app.noteMeetings, contexts: notes.workspace.contexts, mode: mode) }
-    private var allLabels: [String] { index.labels }
-    private var labels: [String] { allLabels.filter { query.isEmpty || $0.localizedCaseInsensitiveContains(query) } }
-    private var related: [Meeting] { index.meetings(for: selected) }
+    private var labels: [String] { mode == "series" ? [] : index.labels }
+    private var related: [Meeting] { mode == "series" ? [] : index.meetings(for: selected) }
     private var briefRequest: ContextBriefRequest {
         ContextBriefRequest(folderID: app.folderSelection, mode: mode, label: selected, meetings: related)
     }
@@ -722,80 +721,78 @@ struct NotesContextsView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 18) {
                 AppWorkspaceHeader(title: L("Проекты и люди")) {
-                    AppTabBar(label: L("Проекты или люди"), selection: $mode,
-                              tabs: [AppTab(L("Проекты"), value: "project"), AppTab(L("Люди"), value: "person")],
+                    AppTabBar(label: L("Проекты, люди или серии"), selection: $mode,
+                              tabs: [AppTab(L("Проекты"), value: "project"), AppTab(L("Люди"), value: "person"), AppTab(L("Серии"), value: "series")],
                               identifier: "contexts.mode")
                 }
-                HStack(alignment: .top, spacing: 18) {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(L("Встречи по общему проекту или человеку.")).font(AppTypography.control).foregroundStyle(Ink.secondaryText)
-                        if let folder = app.notes.folder(app.folderSelection) {
-                            Label(LF("В папке «{0}»", arguments: [String(describing: (folder.name))]), systemImage: "folder").font(AppTypography.caption).foregroundStyle(Ink.secondaryText)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                    if !allLabels.isEmpty {
-                        Button { assigning = true } label: { Label(L("Связать встречу…"), systemImage: "plus") }
-                            .accessibilityIdentifier("contexts.add").disabled(app.noteMeetings.isEmpty || app.isTerminating)
-                    }
-                }
-                if !allLabels.isEmpty {
-                    HStack(spacing: 12) {
-                        AfterCompactPicker(mode == "project" ? L("Выбрать проект") : L("Выбрать человека"), selection: $selected,
-                            options: (labels.isEmpty ? [.init(title: L("Ничего не найдено"), value: "")] : [])
-                                + labels.map { .init(title: $0, value: $0) }, showsLabel: false, searchable: true, identifier: "contexts.selection")
-                        if !selected.isEmpty { Text(LF("Встреч: {0}", arguments: [String(describing: (related.count))])).font(AppTypography.caption).foregroundStyle(.secondary) }
-                        if mode == "project", !selected.isEmpty, app.isFeatureEnabled(.knowledgeBase) {
-                            Button { app.voice.presentProjectBrief(selected) } label: {
-                                Label(L("Подготовиться к созвону"), systemImage: "sparkle")
-                            }.buttonStyle(AfterSoftButtonStyle())
-                                .disabled(app.voice.isWorking || app.isTerminating)
-                                .accessibilityIdentifier("contexts.project-brief")
-                        }
-                        if allLabels.count > 7 || !query.isEmpty {
-                            TextField(L("Фильтр"), text: $query).afterSearchField().frame(maxWidth: 300)
-                                .accessibilityLabel(mode == "project" ? L("Найти проект") : L("Найти человека"))
-                        }
-                    }
-                }
-                if selected.isEmpty && notes.error == nil {
-                    VStack(spacing: 0) {
-                        NotesEmpty(title: query.isEmpty ? (mode == "project" ? L("Проектов пока нет") : L("Людей пока нет")) : L("Ничего не найдено"),
-                                   text: query.isEmpty ? (app.noteMeetings.isEmpty ? LF("Сначала добавьте встречу{0}.", arguments: [String(describing: (app.folderSelection == nil ? "" : L(" в эту папку")))]) : L("Свяжите встречу с проектом или человеком, чтобы собрать её заметки и договорённости здесь.")) : "", icon: mode == "project" ? "rectangle.3.group" : "person.2")
-                        if query.isEmpty {
-                            if app.noteMeetings.isEmpty {
-                                Button(L("Открыть встречи")) { app.librarySection = "meetings" }
-                                    .accessibilityIdentifier("contexts.openMeetings")
-                            } else {
-                                Button(L("Связать встречу…")) { assigning = true }
-                                    .buttonStyle(AfterSoftButtonStyle(.primary)).tint(Ink.actionFill).accessibilityIdentifier("contexts.add")
-                            }
-                            Text(L("Папки задают настройки. Проекты и люди собирают связанные встречи."))
-                                .font(AppTypography.caption).foregroundStyle(Ink.secondaryText).multilineTextAlignment(.center).frame(maxWidth: 440).padding(.top, 16)
-                        }
-                    }.frame(maxWidth: .infinity)
-                } else {
-                    ForEach(related) { meeting in brief(meeting) }
-                }
+                if mode == "series" { MeetingSeriesLibrary() }
+                else { contextList }
             }.appContentLayout()
         }.onAppear {
             Task { await notes.refresh() }
             if let target = notes.contextSelection { mode = notes.contextMode; selected = target; notes.contextSelection = nil }
             normalizeSelection()
         }
-            .onChange(of: mode) { _, _ in query = ""; normalizeSelection() }
-            .onChange(of: query) { _, _ in normalizeSelection() }
-            .onChange(of: allLabels) { _, _ in normalizeSelection() }
-            .onChange(of: app.folderSelection) { _, _ in query = ""; normalizeSelection() }
+            .onChange(of: mode) { _, _ in normalizeSelection() }
+            .onChange(of: labels) { _, _ in normalizeSelection() }
+            .onChange(of: app.folderSelection) { _, _ in normalizeSelection() }
             .task(id: briefRequest) { await briefs.load(root: app.root, request: briefRequest) }
             .onDisappear { briefs.cancel() }
             .sheet(isPresented: $assigning) {
                 ContextAssignmentSheet(notes: notes, mode: mode, suggestedLabel: selected) { savedLabel in
-                    query = ""; selected = savedLabel
+                    selected = savedLabel
                 }.environmentObject(app)
             }
+            .sheet(item: $planning) { meeting in MeetingPlanSheet(meeting: meeting).environmentObject(app) }
             .sheet(item: $editingContext) { meeting in MeetingContextEditor(notes: notes, meeting: meeting).environmentObject(app).appControlDefaults() }
             .overlay(alignment: .bottomTrailing) { NotesMessage(notes: notes).padding(12).frame(maxWidth: 440) }
+    }
+    @ViewBuilder private var contextList: some View {
+        HStack(alignment: .top, spacing: 18) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(L("Встречи по общему проекту или человеку.")).font(AppTypography.control).foregroundStyle(Ink.secondaryText)
+                if let folder = app.notes.folder(app.folderSelection) {
+                    Label(LF("В папке «{0}»", arguments: [String(describing: (folder.name))]), systemImage: "folder").font(AppTypography.caption).foregroundStyle(Ink.secondaryText)
+                }
+            }
+            Spacer(minLength: 0)
+            if !labels.isEmpty {
+                Button { assigning = true } label: { Label(L("Связать встречу…"), systemImage: "plus") }
+                    .accessibilityIdentifier("contexts.add").disabled(app.noteMeetings.isEmpty || app.isTerminating)
+            }
+        }
+        if !labels.isEmpty {
+            HStack(spacing: 12) {
+                AfterCompactPicker(mode == "project" ? L("Выбрать проект") : L("Выбрать человека"), selection: $selected,
+                    options: (labels.isEmpty ? [.init(title: L("Ничего не найдено"), value: "")] : [])
+                        + labels.map { .init(title: $0, value: $0) }, showsLabel: false, searchable: true, identifier: "contexts.selection")
+                if !selected.isEmpty { Text(LF("Встреч: {0}", arguments: [String(describing: (related.count))])).font(AppTypography.caption).foregroundStyle(.secondary) }
+                if mode == "project", !selected.isEmpty, app.isFeatureEnabled(.knowledgeBase) {
+                    Button { app.voice.presentProjectBrief(selected) } label: {
+                        Label(L("Подготовиться к созвону"), systemImage: "sparkle")
+                    }.buttonStyle(AfterSoftButtonStyle())
+                        .disabled(app.voice.isWorking || app.isTerminating)
+                        .accessibilityIdentifier("contexts.project-brief")
+                }
+            }
+        }
+        if selected.isEmpty && notes.error == nil {
+            VStack(spacing: 0) {
+                NotesEmpty(title: mode == "project" ? L("Проектов пока нет") : L("Людей пока нет"),
+                           text: app.noteMeetings.isEmpty ? LF("Сначала добавьте встречу{0}.", arguments: [String(describing: (app.folderSelection == nil ? "" : L(" в эту папку")))]) : L("Свяжите встречу с проектом или человеком, чтобы собрать её заметки и договорённости здесь."), icon: mode == "project" ? "rectangle.3.group" : "person.2")
+                if app.noteMeetings.isEmpty {
+                    Button(L("Открыть встречи")) { app.librarySection = "meetings" }
+                        .accessibilityIdentifier("contexts.openMeetings")
+                } else {
+                    Button(L("Связать встречу…")) { assigning = true }
+                        .buttonStyle(AfterSoftButtonStyle(.primary)).tint(Ink.actionFill).accessibilityIdentifier("contexts.add")
+                }
+                Text(L("Папки задают настройки. Проекты и люди собирают связанные встречи."))
+                    .font(AppTypography.caption).foregroundStyle(Ink.secondaryText).multilineTextAlignment(.center).frame(maxWidth: 440).padding(.top, 16)
+            }.frame(maxWidth: .infinity)
+        } else {
+            ForEach(related) { meeting in brief(meeting) }
+        }
     }
     private func normalizeSelection() {
         if !labels.contains(selected) { selected = labels.first ?? "" }
@@ -840,7 +837,13 @@ struct NotesContextsView: View {
                 if briefs.loading { ProgressView().controlSize(.small).accessibilityLabel(L("Загрузка конспекта")) }
                 else { Text(L("Конспект ещё не создан. Откройте встречу, чтобы добавить заметки.")).font(AppTypography.control).foregroundStyle(.secondary) }
             }
-            HStack { Spacer(); Button(L("Изменить связь…")) { editingContext = meeting }.buttonStyle(.borderless).font(AppTypography.control).accessibilityIdentifier("contexts.edit." + meeting.id) }
+            HStack {
+                Button { planning = meeting } label: {
+                    Label(app.speakerPlan(for: meeting.id).series?.name ?? L("Серия и участники"), systemImage: "repeat").lineLimit(1)
+                }.accessibilityIdentifier("contexts.series." + meeting.id)
+                Spacer()
+                Button(L("Изменить связь…")) { editingContext = meeting }.accessibilityIdentifier("contexts.edit." + meeting.id)
+            }.buttonStyle(.borderless).font(AppTypography.control)
         }.padding(16).background(Ink.soft, in: RoundedRectangle(cornerRadius: 10))
     }
 }

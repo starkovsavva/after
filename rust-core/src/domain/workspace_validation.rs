@@ -1,6 +1,11 @@
 //! Pure aggregate validation; values do not depend on validators.
 use super::workspace::{CapturedNote, NotesWorkspace};
 use anyhow::{ensure, Context, Result};
+use unicode_normalization::UnicodeNormalization;
+pub(crate) const INVALID_PLAN: &str = "Проверьте параметры серии и встречи.";
+pub(crate) const SERIES_CONFLICT: &str = "Серия изменилась или удалена. Обновите список.";
+pub(crate) const COUNT_ERROR: &str =
+    "Выберите автоматическое определение или укажите от 1 до 100 участников.";
 pub(crate) const MAX_TEXT: usize = 100_000;
 const MAX_NOTES: usize = 10_000;
 pub(crate) fn valid_id(value: &str) -> bool {
@@ -150,9 +155,45 @@ pub(crate) fn validate_note(note: &CapturedNote) -> Result<()> {
     }
     Ok(())
 }
+fn validate_speaker_plans(data: &NotesWorkspace) -> Result<()> {
+    ensure!(data.meeting_series.len() <= MAX_NOTES, INVALID_PLAN);
+    let mut ids = std::collections::HashSet::new();
+    let mut names = std::collections::HashSet::new();
+    for series in &data.meeting_series {
+        ensure!(
+            uuid::Uuid::parse_str(&series.id)
+                .is_ok_and(|id| !id.is_nil() && id.to_string() == series.id)
+                && ids.insert(&series.id)
+                && (1..=i64::MAX as u64).contains(&series.revision),
+            INVALID_PLAN
+        );
+        ensure!(series.speaker_count <= 100, COUNT_ERROR);
+        ensure!(
+            !series.name.trim().is_empty()
+                && [&series.name, &series.project, &series.person].iter()
+                    .all(|text| text.len() <= 512 && !text.chars().any(char::is_control)),
+            "Проверьте название серии, проект и имя человека."
+        );
+        let name = series.name.split_whitespace().collect::<Vec<_>>().join(" ");
+        ensure!(
+            names.insert(name.to_lowercase().nfc().collect::<String>()),
+            "Серия с таким названием уже есть."
+        );
+    }
+    for context in &data.contexts {
+        if let Some(id) = &context.series_id {
+            ensure!(ids.contains(id), INVALID_PLAN);
+        }
+        if let Some(count) = context.speaker_count {
+            ensure!(count <= 100, COUNT_ERROR);
+        }
+    }
+    Ok(())
+}
 pub(crate) fn validate_workspace(data: &NotesWorkspace) -> Result<()> {
     super::task_validation::validate_workspace(data)?;
     super::profiles::validate_workspace(data)?;
+    validate_speaker_plans(data)?;
     ensure!(
         data.notes.len() <= MAX_NOTES
             && data.templates.len() <= 100

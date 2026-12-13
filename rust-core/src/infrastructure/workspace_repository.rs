@@ -319,6 +319,7 @@ fn canonicalize_aliases(value: &Value) -> Value {
                 ("meetingId", "meetingID"),
                 ("templateId", "templateID"),
                 ("folderId", "folderID"),
+                ("seriesId", "seriesID"),
             ][..],
         ),
     ] {
@@ -407,6 +408,7 @@ fn entities(value: &Value) -> Result<BTreeMap<(String, String), Entity>> {
         ("folders", "folder", "id"),
         ("templates", "template", "id"),
         ("contexts", "meetingContext", "meetingID"),
+        ("meetingSeries", "meetingSeries", "id"),
         ("taskWorkspaces", "task", "noteID"),
     ] {
         for item in value[section].as_array().into_iter().flatten() {
@@ -521,6 +523,15 @@ fn commit(
         let after = new.get(key);
         if before.map(|v| &v.fingerprint) == after.map(|v| &v.fingerprint) {
             continue;
+        }
+        // Client-generated series IDs are single use. Replaying a stale
+        // creation after deletion must not revive an old revision chain.
+        if key.0 == "meetingSeries" && before.is_none() {
+            let deleted: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_entities WHERE kind='meetingSeries' AND entity_id=?1 AND deleted=1)",
+                [&key.1], |row| row.get(0),
+            )?;
+            ensure!(!deleted, crate::domain::workspace_validation::SERIES_CONFLICT);
         }
         let (entity_revision, entity_updated, digest, deleted) = match after {
             Some(entity) => (

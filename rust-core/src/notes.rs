@@ -10,10 +10,12 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+mod series;
+
 const MAX_ATTACHMENT: u64 = 25 * 1_048_576;
 const CONFLICT: &str = "Заметка уже изменена в другом окне. Обновите данные; ваш текст остаётся в редакторе.";
 
-pub use crate::domain::workspace::{NoteAttachment, CapturedNote, NoteTemplate, MeetingContext, NotesWorkspace};
+pub use crate::domain::workspace::{NoteAttachment, CapturedNote, NoteTemplate, MeetingContext, MeetingSeries, NotesWorkspace};
 pub(crate) use crate::domain::workspace::{task_signature};
 pub(crate) use crate::domain::workspace_validation::{valid_id, bounded, validate_note, attachment_type, MAX_TEXT};
 pub(crate) use crate::infrastructure::workspace_files::{directory, lock, try_lock, private_directory};
@@ -157,8 +159,14 @@ pub fn save_context(root:&Path,mut context:MeetingContext) -> Result<MeetingCont
     let dir=directory(root)?; let _lock=lock(&dir)?; let mut data=load(&dir)?;
     ensure_meeting(root,Some(&context.meeting_id))?;
     if let Some(id)=&context.template_id { ensure!(data.templates.iter().any(|t|&t.id == id),"Шаблон не найден"); }
+    // Legacy context editors own labels, template and folder only. Even a
+    // freshly encoded null must not erase a separately saved speaker plan.
+    context.series_id = None;
+    context.speaker_count = None;
     if let Some(index)=data.contexts.iter().position(|c|c.meeting_id == context.meeting_id) {
         ensure!(data.contexts[index].revision == context.revision,"Контекст уже изменён. Обновите данные.");
+        context.series_id = data.contexts[index].series_id.clone();
+        context.speaker_count = data.contexts[index].speaker_count;
         context.revision=bumped(context.revision)?; data.contexts[index]=context.clone();
     } else { ensure!(context.revision == 0,"Контекст уже изменён. Обновите данные."); context.revision=1; data.contexts.push(context.clone()); }
     persist(&dir,&data)?; Ok(context)
@@ -275,7 +283,8 @@ pub fn dispatch(root:&Path,value:&Value) -> Result<Value> {
     let string=|key:&str|value[key].as_str().with_context(||format!("Нет поля {key}"));
     let revision=||value["revision"].as_u64().context("Нет ревизии заметки");
     match value["command"].as_str().unwrap_or("") {
-        "notes-list"=>{let data=list(root)?;Ok(json!({"notes":data.notes,"templates":data.templates,"contexts":data.contexts,"folders":data.folders}))},
+        "notes-list"=>{let data=list(root)?;Ok(json!({"notes":data.notes,"templates":data.templates,"contexts":data.contexts,"folders":data.folders,"meetingSeries":data.meeting_series}))},
+        "speaker-plan-resolve" | "speaker-plan-save" | "series-save" | "series-delete" => series::dispatch(root,value),
         "note-save"=>Ok(serde_json::to_value(save_note(root,serde_json::from_value(value["note"].clone())?)?)?),
         "note-save-copy"=>Ok(serde_json::to_value(save_note_copy(root,serde_json::from_value(value["note"].clone())?,string("sourceNoteID")?)?)?),
         "note-delete"=>delete_note(root,string("id")?,revision()?),
@@ -664,7 +673,7 @@ mod tests {
     }
     #[test] fn context_and_template_revisions_preserve_meeting_data() {
         let root=tempfile::tempdir().unwrap(); let dir=meeting(root.path(),"one"); let original=fs::read(dir.join("meta.json")).unwrap();
-        let context=save_context(root.path(),MeetingContext{meeting_id:"one".into(),project:"Ремонт".into(),person:"Анна".into(),template_id:Some("purchases".into()),folder_id:None,revision:0}).unwrap();
+        let context=save_context(root.path(),MeetingContext{meeting_id:"one".into(),project:"Ремонт".into(),person:"Анна".into(),template_id:Some("purchases".into()),..Default::default()}).unwrap();
         assert!(save_context(root.path(),MeetingContext{revision:0,..context.clone()}).is_err());
         let builtin=list(root.path()).unwrap().templates[0].clone(); delete_template(root.path(),&builtin.id,builtin.revision).unwrap();
         assert!(list(root.path()).unwrap().contexts[0].template_id.is_none()); assert_eq!(fs::read(dir.join("meta.json")).unwrap(),original);
@@ -697,7 +706,7 @@ mod tests {
     #[test] fn preparation_links_existing_project_or_person_and_skips_deleted_meetings() {
         let root=tempfile::tempdir().unwrap(); for id in ["one","two","three"] { meeting(root.path(),id); }
         for (id,project,person) in [("one","Ремонт","Анна"),("two"," ремонт ","Борис"),("three","Другое","АННА")] {
-            save_context(root.path(),MeetingContext{meeting_id:id.into(),project:project.into(),person:person.into(),template_id:None,folder_id:None,revision:0}).unwrap();
+            save_context(root.path(),MeetingContext{meeting_id:id.into(),project:project.into(),person:person.into(),..Default::default()}).unwrap();
         }
         assert_eq!(brief(root.path(),"one").unwrap()["meetingIDs"],json!(["two","three"]));
         fs::remove_dir_all(root.path().join("meetings/two")).unwrap(); assert_eq!(brief(root.path(),"one").unwrap()["meetingIDs"],json!(["three"]));

@@ -119,7 +119,75 @@ enum RecordingNativeChecks {
         }
         print("PASS: 560 px native dialog fits both densities at largest text size; stale display preference cannot block Start")
         try await folderProfiles(root: root)
-        print("6 native recording groups passed")
+        try await seriesIntake(root: root)
+        print("7 native recording groups passed")
+    }
+
+    private static func seriesIntake(root: URL) async throws {
+        let app = AppStore(preview: true, recorder: ProfileRecorder()) { job, _, _ in
+            guard ["finalize", "transcribe"].contains(job.kind) else { throw AppError.message("Unexpected series job") }
+            return WorkerEvent(event: "done", message: "Synthetic speech executor")
+        }
+        app.settings.speechMode = "local"; app.settings.autoSummary = false
+        app.settings.diarization = true; app.settings.speakerCount = 4; app.runtimeReady = true
+        let template = NoteTemplate(name: "Lesson template", body: "Lesson notes")
+        try expect(app.notes.saveTemplate(template), "Could not save the lesson template")
+        app.settings.defaultTemplateID = template.id
+        let folder = try required(app.notes.saveFolder(LibraryFolder(name: "Lessons")), "Could not save the lessons folder")
+        let draft = MeetingSeries(name: "Weekly", project: "English", person: "Tutor", speakerCount: 2)
+        try app.saveMeetingSeries(draft)
+        let series = try required(app.meetingSeries.first { $0.id == draft.id }, "No saved lesson series")
+        let guest = RecordingDestination(folderID: folder.id, series: series, speakerCount: 3)
+        await app.startRecording(systemAudio: false, title: "Guest", destination: guest)
+        let recorded = try required(app.captureMeetingID, "Synthetic guest recording did not start")
+        try expect(try app.transcriptionArguments(for: recorded) == ["--speakers", "3"], "Guest override was lost before Stop")
+        await app.stopRecording()
+        try expect(app.error == nil && app.folderSelection == folder.id, "Guest recording failed or lost its folder")
+
+        let source = root.appendingPathComponent("next-lesson.wav")
+        try SourcePlaybackNativeChecks.silentWAV().write(to: source)
+        let before = Set(app.meetings.map(\.id))
+        let host = NativeHost(AnyView(Color.clear.modifier(MeetingImportPresentation(store: app))), height: 480)
+        defer { host.close() }
+        app.importFile(source)
+        try expect(!app.busy && app.pendingMeetingImport?.folderID == folder.id, "Import started before series selection")
+        app.folderSelection = nil
+        try await settle(host) { host.window.attachedSheet != nil && node("import.confirm", in: host) != nil }
+        let sheet = try required(host.window.attachedSheet?.contentView, "Import sheet missing")
+        try await NativePickerChecks.select(title: "Weekly · English · Tutor", identifier: "import.series", in: [sheet])
+        try expect(try required(node("import.confirm", in: host), "Import confirmation missing").press(), "Cannot confirm import")
+        try await settle(host) {
+            app.jobs.jobs.contains { !before.contains($0.objectID) && $0.kind == "transcribe" && !$0.active } || app.error != nil
+        }
+        let imported = try required(app.meetings.first { !before.contains($0.id) }, app.error ?? "Next lesson missing")
+        try expect(!app.busy && app.pendingMeetingImport == nil && app.error == nil, "Import failed or stayed pending")
+        let reopened = AppStore(preview: true)
+        let cases: [(String, Int, Int?)] = [(recorded, 3, 3), (imported.id, 2, nil)]
+        for (id, count, override) in cases {
+            let context = reopened.notes.context(for: id)
+            let job = app.jobs.jobs.first { $0.objectID == id && $0.kind == "transcribe" }
+            let expected = ["--speakers", String(count)]
+            try expect(context.folderID == folder.id && context.templateID == template.id && context.seriesID == series.id &&
+                       context.project == series.project && context.person == series.person && context.speakerCount == override,
+                       "Template, folder or series fields were lost or a one-off guest leaked to the next meeting")
+            try expect(job?.state == "succeeded" && job?.config.extra == expected && job?.config.folderID == folder.id,
+                       "The queued job did not freeze the chosen series count and folder")
+            try expect(try reopened.transcriptionArguments(for: id) == expected, "Series arguments changed after reopen")
+        }
+        try expect(reopened.meetingSeries.contains(series), "One-off guest edited the series defaults")
+
+        // A concurrent edit can arrive after selection, before hardware startup finishes.
+        var changed = series
+        changed.name = "Renamed"
+        try reopened.saveMeetingSeries(changed)
+        await app.startRecording(systemAudio: false, title: "Conflict", destination: guest)
+        let conflict = try required(app.captureMeetingID, "A rejected series revision discarded an active capture")
+        try expect(app.error != nil, "A rejected series revision must be visible")
+        await app.stopRecording()
+        try expect(app.sourceMediaURL(for: conflict) != nil && !app.jobs.jobs.contains { $0.objectID == conflict && $0.kind == "transcribe" },
+                   "A series conflict discarded the source or started ASR with an unintended count")
+        await app.jobs.shutdown()
+        print("PASS: recording with a guest and subsequent WAV import queue 3 then 2 speakers; folder, template and source survive conflicts")
     }
 
     private static func folderProfiles(root: URL) async throws {
@@ -275,6 +343,7 @@ enum RecordingNativeChecks {
             if let view = object as? NSView { for child in view.subviews { visit(child, depth: depth + 1) } }
         }
         visit(host.view, depth: 0)
+        if let sheet = host.window.attachedSheet?.contentView { visit(sheet, depth: 0) }
         func visitChildren(_ window: NSWindow) {
             for child in window.childWindows ?? [] {
                 if let content = child.contentView { visit(content, depth: 0) }

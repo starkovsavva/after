@@ -10,9 +10,33 @@ import AfterCore
 struct RecordingDestination: Equatable {
     var folderID: String?
     var generateCards: Bool? = nil
+    var series: MeetingSeries? = nil
+    var speakerCount: Int? = nil
 }
 
 extension AppStore {
+    func validateSeriesChoice(_ destination: RecordingDestination) -> Bool {
+        if let series = destination.series, !notes.workspace.meetingSeries.contains(series) {
+            error = L("Серия изменилась или удалена. Выберите серию заново.")
+            return false
+        }
+        return true
+    }
+
+    // At this point the import or hardware start is committed. A rejected
+    // series revision must not enter the capture cancellation/cleanup path.
+    func applyInitialSeries(_ destination: RecordingDestination, to id: String) -> Bool {
+        guard let series = destination.series else { return true }
+        do {
+            try assignSeries(series, to: id, speakerCount: destination.speakerCount)
+            return true
+        } catch {
+            self.error = LF("Не удалось назначить серию. Проверьте её перед распознаванием. {0}",
+                            arguments: [error.localizedDescription])
+            return false
+        }
+    }
+
     func startRecording(systemAudio: Bool, video: Bool = false, title: String) async {
         await startRecording(systemAudio: systemAudio, video: video, title: title,
                              destination: RecordingDestination(folderID: folderSelection))
@@ -27,6 +51,7 @@ extension AppStore {
             error = L("Папка удалена. Выберите другую папку перед записью.")
             return
         }
+        guard validateSeriesChoice(destination) else { return }
         cancelKnowledgeRebuildGeneration()
         cancelKnowledgeGraphGeneration()
         startingRecording = true
@@ -78,17 +103,23 @@ extension AppStore {
                 throw AppError.message(failure.message)
             }
             try write(meeting, directory.appendingPathComponent("meta.json"))
-            if let destinationFolderID, !notes.assignMeetingFolder(meeting.id, folderID: destinationFolderID) {
-                recordingFolderFailures.insert(meeting.id)
-                self.error = L("Запись началась без папки. Выберите папку после сохранения встречи.")
-            }
+            let folderAssigned = destinationFolderID.map { notes.assignMeetingFolder(meeting.id, folderID: $0) } ?? true
             isRecording = true; recordingID = meeting.id; recordingDate = Date()
             GuidanceController.shared.recordUsage("recording", root: root)
             recordingSleepLease.setActive(true, reason: L("After записывает встречу"))
             jobs.setRecording(true)
             // Start already opens this meeting; its sidebar must describe the same destination.
             folderSelection = notes.context(for: meeting.id).folderID; libraryFilter = ""
-            reloadLibrary(); librarySection = "meetings"; selection = meeting.id; tab = "notes"; loadSelection(); applyDefaultNoteTemplate(to: meeting.id); showingRecord = false
+            reloadLibrary(); librarySection = "meetings"; selection = meeting.id; tab = "notes"; loadSelection()
+            if !folderAssigned {
+                recordingDestinationFailures.insert(meeting.id)
+                error = L("Запись началась без папки. Выберите папку после сохранения встречи.")
+            } else if !applyInitialSeries(destination, to: meeting.id) {
+                recordingDestinationFailures.insert(meeting.id)
+            } else {
+                applyDefaultNoteTemplate(to: meeting.id)
+            }
+            showingRecord = false
         } catch is CancellationError {
             try? await recorder.stop()
             // This directory belongs to this uncommitted start, never an existing meeting.
@@ -112,8 +143,8 @@ extension AppStore {
     func stopRecording(finalize: Bool = true) async {
         guard let id = recordingID, isRecording, !stoppingRecording else { return }
         let duration = Date().timeIntervalSince(recordingDate ?? Date())
-        let folderAssignmentFailed = recordingFolderFailures.remove(id) != nil
-        let transcribeAfterSave = processAfterRecording && !folderAssignmentFailed
+        let destinationFailed = recordingDestinationFailures.remove(id) != nil
+        let transcribeAfterSave = processAfterRecording && !destinationFailed
         stoppingRecording = true
         finalizingMeetingIDs.insert(id)
         defer {
@@ -142,7 +173,9 @@ extension AppStore {
                let index = meetings.firstIndex(where: { $0.id == id }) { meetings[index] = fresh }
             finalizingMeetingIDs.remove(id)
             if selection == id { prepareSelectedPlayback() }
-            if transcribeAfterSave && runtimeReady { await processMeeting(id) }
+            if destinationFailed {
+                notice = L("Запись сохранена. Проверьте папку и серию встречи перед распознаванием.")
+            } else if transcribeAfterSave && runtimeReady { await processMeeting(id) }
             else { notice = runtimeReady ? L("Встреча записана и сохранена в MP3.") : L("Встреча сохранена в MP3. Для транскрипции подготовьте распознавание в настройках.") }
         } catch is CancellationError {
             notice = Self.stoppedProcessingMessage

@@ -403,12 +403,15 @@ struct RecordView: View {
     @State private var videoQuality: RecordingVideoQuality = .compact
     @State private var recordingError: String?
     @State private var folderID = ""
+    @State private var selectedSeries: MeetingSeries?
+    @State private var speakerCount: Int?
     @State private var cardsChoice = "inherit"
     @State private var showingProcessing = false
     @State private var preparingCapture = false
     @State private var captureTask: Task<Void, Never>?
     private var startLocked: Bool { preparingCapture || store.startingRecording }
     private var destinationExists: Bool { folderID.isEmpty || store.notes.folder(folderID) != nil }
+    private var seriesExists: Bool { selectedSeries.map { store.notes.workspace.meetingSeries.contains($0) } ?? true }
     private var profileSettings: AppSettings { store.effectiveSettings(folderID: folderID.isEmpty ? nil : folderID) }
     private var folderGeneratesCards: Bool { store.notes.folder(folderID)?.overrides.generateCards ?? false }
     private var processingSummary: String {
@@ -418,7 +421,7 @@ struct RecordView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: store.notes.workspace.meetingSeries.isEmpty && selectedSeries == nil ? 18 : 13) {
             Text(L("Запись встречи")).font(AppTypography.modalTitle)
             TextField(L("Название встречи"), text: $title).textFieldStyle(.roundedBorder)
                 .accessibilityLabel(L("Название новой встречи")).disabled(startLocked)
@@ -426,6 +429,8 @@ struct RecordView: View {
                 options: [.init(title: L("Без папки · настройки приложения"), value: "")]
                     + store.notes.folders.map { .init(title: $0.name, value: $0.id) }
                     + (destinationExists ? [] : [.init(title: L("Папка недоступна"), value: folderID)]), searchable: true, identifier: "record.folder").accessibilityIdentifier("record.folder").disabled(startLocked)
+            NewMeetingSeriesPicker(store: store, selected: $selectedSeries, speakerCount: $speakerCount,
+                                   identifier: "record.series").disabled(startLocked)
             Button { showingProcessing = true } label: {
                 HStack(spacing: 10) {
                     Image(systemName: "slider.horizontal.3").foregroundStyle(Ink.secondaryText)
@@ -502,7 +507,8 @@ struct RecordView: View {
                     store.settings.recordAudioQuality = audioQuality; store.settings.recordVideoQuality = videoQuality
                     guard store.saveSettings() else { recordingError = store.error; return }
                     let destination = RecordingDestination(folderID: folderID.isEmpty ? nil : folderID,
-                        generateCards: cardsChoice == "inherit" ? nil : cardsChoice == "on")
+                        generateCards: cardsChoice == "inherit" ? nil : cardsChoice == "on",
+                        series: selectedSeries, speakerCount: speakerCount)
                     let captureTitle = title, captureSystemAudio = systemAudio, captureVideo = video
                     preparingCapture = true
                     captureTask = Task {
@@ -513,7 +519,7 @@ struct RecordView: View {
                         if !store.isRecording { recordingError = store.error }
                     }
                 }.buttonStyle(AfterSoftButtonStyle(.primary, tint: Ink.recordFill))
-                    .disabled(startLocked || !destinationExists).keyboardShortcut(.defaultAction)
+                    .disabled(startLocked || !destinationExists || !seriesExists).keyboardShortcut(.defaultAction)
                     .accessibilityIdentifier("record.start")
             }
         }.padding(AppLayout.contentInset).frame(width: 560).appControlDefaults().tint(Ink.accent)

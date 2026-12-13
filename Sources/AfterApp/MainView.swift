@@ -160,6 +160,7 @@ struct MainView: View {
         }
         .sheet(isPresented: $store.showingSettings) { SettingsView(section: store.settingsSection).environmentObject(store) }
         .sheet(isPresented: $store.showingRecord) { RecordView().environmentObject(store) }
+        .modifier(MeetingImportPresentation(store: store))
         .modifier(KnowledgeGraphAutomationObserver(store: store))
         .alert(L("Переместить встречу в Корзину?"), isPresented: $confirmDelete, presenting: pendingDeleteMeeting) { meeting in
             Button(L("Отмена"), role: .cancel) {}

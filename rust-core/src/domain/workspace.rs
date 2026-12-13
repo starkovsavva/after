@@ -105,6 +105,17 @@ pub struct NoteTemplate {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MeetingSeries {
+    pub id: String,
+    pub name: String,
+    pub project: String,
+    pub person: String,
+    /// Zero means automatic detection. A positive count includes the user.
+    pub speaker_count: u8,
+    pub revision: u64,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MeetingContext {
     #[serde(rename = "meetingID", alias = "meetingId")]
     pub meeting_id: String,
@@ -116,6 +127,11 @@ pub struct MeetingContext {
     pub template_id: Option<String>,
     #[serde(default, rename = "folderID", alias = "folderId")]
     pub folder_id: Option<String>,
+    #[serde(default, rename = "seriesID", alias = "seriesId", skip_serializing_if = "Option::is_none")]
+    pub series_id: Option<String>,
+    /// None inherits the series or app default. Some(0) explicitly selects auto.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_count: Option<u8>,
     #[serde(default)]
     pub revision: u64,
 }
@@ -130,6 +146,8 @@ pub struct NotesWorkspace {
     pub templates: Vec<NoteTemplate>,
     #[serde(default)]
     pub contexts: Vec<MeetingContext>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub meeting_series: Vec<MeetingSeries>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub voice_plans: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -155,6 +173,7 @@ pub(crate) fn defaults() -> NotesWorkspace {
         notes: vec![],
         templates,
         contexts: vec![],
+        meeting_series: vec![],
         voice_plans: vec![],
         voice_operations: vec![],
         task_workspaces: vec![],

@@ -33,7 +33,11 @@ enum ContextsNativeChecks {
         guard ProcessInfo.processInfo.arguments.contains("--preview"), let path = ProcessInfo.processInfo.environment["POSLE_DATA_DIR"] else { throw AppError.message("Disposable context preview required") }
         let root = URL(fileURLWithPath: path).resolvingSymlinksInPath()
         try expect(["/private/tmp", "/tmp"].contains(root.deletingLastPathComponent().path) && root.lastPathComponent.hasPrefix("posle-native-check-"), "Disposable context root required")
-        let app = AppStore(preview: true); app.settings.features.tasks = true
+        let app = AppStore(preview: true) { job, _, _ in
+            guard job.kind == "diarize" else { throw AppError.message("Unexpected job in context check") }
+            return WorkerEvent(event: "done", message: "Synthetic voice separation")
+        }
+        app.settings.features.tasks = true
         guard let english = app.notes.saveFolder(LibraryFolder(name: "Английский")), let work = app.notes.saveFolder(LibraryFolder(name: "Работа")) else { throw AppError.message("Context folders fixture failed") }
         let lesson = Meeting(title: "Практика разговорного английского", source: "synthetic.mp3")
         let planning = Meeting(title: "Планирование запуска", source: "synthetic.mp3")
@@ -110,7 +114,110 @@ enum ContextsNativeChecks {
         print("PASS: context index handles labels and deleted meetings; cancelled summary loads do not refill a closed scope")
         try await verifyTemplateRetry(app: app, meeting: lesson, window: window, root: root, appearance: appearance)
         try await verifyInheritedDefault(app: app, template: app.notes.templates.first(where: { $0.name == "План занятия" })!, root: root)
-        print("8 native context checks passed")
+        try await verifySeries(app: app, meeting: lesson, window: window, root: root)
+        print("9 native context checks passed")
+    }
+    private static func verifySeries(app: AppStore, meeting: Meeting, window: NSWindow, root: URL) async throws {
+        let id = meeting.id
+        let before = app.notes.context(for: id)
+        app.settings.speakerCount = 0
+        app.settings.diarization = true
+        try press(window, "contexts.mode.series")
+        try await wait(window) { ids(window).contains("series.create") }
+        try press(window, "series.create")
+        try await wait(window) { ids(window).contains("series.commit") }
+        try edit(window, placeholder: "Название серии", value: "Рабочие встречи")
+        try press(window, "series.commit")
+        try await wait(window) { window.attachedSheet == nil && app.meetingSeries.count == 1 }
+        try press(window, "contexts.mode.project")
+        try await wait(window) { ids(window).contains("contexts.series." + id) }
+        try press(window, "contexts.series." + id)
+        try await wait(window) { ids(window).contains("series.choose") }
+        postKey(window, character: "\u{1b}", code: 53)
+        try await wait(window) { window.attachedSheet == nil }
+
+        app.selection = id
+        app.loadSelection()
+        let phrases = ["How did your interview go?", "It went well, but I struggled with one question.", "Let’s practise that part again."]
+        let segments = (1...42).map { number in
+            Segment(id: number, start: Double(number), end: Double(number) + 0.9,
+                    speaker: "speaker_" + String(number), text: phrases[(number - 1) % phrases.count])
+        }
+        app.transcript = Transcript(duration: 44, segments: segments, warnings: [], model: "fixture")
+        try app.write(app.transcript, app.meetingDirectory(id).appendingPathComponent("transcript.json"))
+        let surface = NSHostingView(rootView: TranscriptView().environmentObject(app).appControlDefaults())
+        surface.sizingOptions = []
+        surface.frame = window.contentView!.frame
+        window.contentView = surface
+        try await wait(window) { ids(window).contains("transcript.speakers") }
+        try press(window, "transcript.speakers")
+        try await wait(window) { ids(window).contains("speakers.warning") && ids(window).contains("series.two") }
+        try expect(ids(window).contains("speakers.setup") && !ids(window).contains("series.recalculate"),
+                   "A missing runtime must still allow setting participants without offering a job")
+        app.runtimeReady = true
+        try await wait(window) { ids(window).contains("series.recalculate") }
+        if let sheet = window.attachedSheet?.contentView { try snapshot(sheet, root.appendingPathComponent("speakers-42.png")) }
+        try press(window, "series.two")
+        try await wait(window) { !ids(window).contains("series.two") && UnsavedEditorRegistry.hasUnsaved }
+        try press(window, "series.recalculate")
+        try await wait(window) { window.attachedSheet?.attachedSheet != nil }
+        guard let panel = window.attachedSheet else { throw AppError.message("Missing speaker review sheet") }
+        try await chooseAlertButton("Отмена", in: panel)
+        try await wait(window) { panel.attachedSheet == nil }
+        try expect(try app.currentSpeakerPlan(for: id).context == before && !app.jobs.contains(objectID: id) &&
+                   app.transcript?.segments == segments && UnsavedEditorRegistry.hasUnsaved,
+                   "Cancelling recalculation must preserve the draft without committing a count or job")
+        try press(window, "series.new")
+        try await wait(window) { ids(window).contains("series.name") }
+        try expect(fieldValue(window, placeholder: "Проект") == before.project && fieldValue(window, placeholder: "Человек") == before.person,
+                   "Creating a series from a lesson should suggest the current project and person")
+        try edit(window, placeholder: "Название серии", value: "Английский каждую неделю")
+        try press(window, "series.save")
+        try await wait(window) { app.notes.context(for: id).seriesID != nil && !UnsavedEditorRegistry.hasUnsaved }
+        let committed = try app.currentSpeakerPlan(for: id)
+        try expect(committed.series?.speakerCount == 2 && committed.context.speakerCount == nil &&
+                   committed.context.folderID == before.folderID && committed.context.templateID == before.templateID &&
+                   committed.context.project == before.project && committed.context.person == before.person &&
+                   app.selected?.speakerNames.isEmpty == true && app.transcript?.segments == segments,
+                   "Saving a series must retain metadata and leave detected voices and text alone")
+        try expect(try app.transcriptionArguments(for: id) == ["--speakers", "2"], "The next ASR run lost the count")
+        try press(window, "speakers.rename.speaker_1")
+        func popup(_ key: String) -> Node? {
+            NSApp.windows.filter(\.isVisible).compactMap(\.contentView).flatMap(nodes).first { $0.identifier == key }
+        }
+        try await wait(window) { popup("speakers.suggest") != nil }
+        try expect(popup("speakers.suggest")?.press() == true, "Person suggestion was unavailable")
+        try await wait(window) { popup("speakers.save") != nil }
+        try expect(app.selected?.speakerNames.isEmpty == true, "A suggestion must not rename a speaker without confirmation")
+        try expect(popup("speakers.save")?.press() == true, "Speaker name could not be confirmed")
+        try await wait(window) { app.selected?.speakerNames["speaker_1"] == before.person }
+        try press(window, "series.recalculate")
+        try await wait(window) { panel.attachedSheet != nil }
+        try await chooseAlertButton("Пересчитать", in: panel)
+        try await wait(window) {
+            window.attachedSheet == nil && app.jobs.jobs.contains { $0.objectID == id && $0.kind == "diarize" &&
+                $0.state == "succeeded" && $0.config.extra == ["--speakers", "2"] }
+        }
+        let reopened = AppStore(preview: true)
+        try expect(reopened.speakerPlan(for: id) == committed, "Reopening changed the lesson plan")
+        guard var updated = committed.series else { throw AppError.message("Series missing") }
+        updated.speakerCount = 3
+        try reopened.saveMeetingSeries(updated)
+        try expect(try app.transcriptionArguments(for: id) == ["--speakers", "3"], "Stale window reused an old series count")
+        app.settings.diarization = false
+        try expect(try app.transcriptionArguments(for: id).contains("--no-diarization"), "Series must never enable disabled speech separation")
+        print("PASS: native series creation, 42 labels, speaker confirmation and storage through a second window")
+    }
+    private static func chooseAlertButton(_ title: String, in panel: NSWindow) async throws {
+        func button() -> NSButton? {
+            guard let alert = panel.attachedSheet?.contentView else { return nil }
+            return nodes(alert).compactMap {
+                ($0.object as? NSButtonCell)?.controlView as? NSButton ?? $0.object as? NSButton
+            }.first { $0.title == title && $0.isEnabled && $0.window?.isKeyWindow == true }
+        }
+        try await wait(panel) { button() != nil }
+        guard let action = button() else { throw AppError.message("Speaker alert button missing") }
+        action.performClick(nil)
     }
     private static func verifyTemplateRetry(app: AppStore, meeting: Meeting, window: NSWindow, root: URL, appearance: Appearance) async throws {
         let notes = app.notes
