@@ -6,63 +6,69 @@
     <description>Обновления After для macOS</description>
     <language>ru</language>
     <item>
-      <title>After 0.19.0</title>
-      <sparkle:version>41</sparkle:version>
-      <sparkle:shortVersionString>0.19.0</sparkle:shortVersionString>
+      <title>After 0.20.0</title>
+      <sparkle:version>47</sparkle:version>
+      <sparkle:shortVersionString>0.20.0</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
       <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-      <pubDate>Sun, 06 Dec 2026 22:12:31 GMT</pubDate>
-      <description sparkle:format="markdown"># After 0.19.0
+      <pubDate>Sun, 13 Dec 2026 17:00:08 GMT</pubDate>
+      <description sparkle:format="markdown"># After 0.20.0
 
 ## Русский
 
-Найдите нужную реплику через Джарвиса, вспомните открытые задачи перед созвоном и переходите между связанными заметками и встречами на графе базы знаний.
+Для регулярных встреч теперь можно один раз указать проект, собеседника и число участников. Например, для уроков английского выберите двух человек, включая себя. Если на одно занятие придёт гость, укажите троих только для этого урока.
 
-- **Джарвис по ⌘K.** Поиск и вопросы теперь в одной панели. Введите «Открой встречу про пилот» или «Найди заметку про бюджет». Если совпадений несколько, выберите нужный материал. Поиск по словам работает без модели. В базе знаний спросите «Что решили про пилот?», чтобы получить ответ со ссылками на источники. Для ответов включите Джарвиса в **Настройки → Возможности** и выберите модель конспекта.
-- **Бриф перед созвоном.** В разделе **Проекты и люди** выберите проект и нажмите **Подготовиться к созвону**. Тот же бриф можно открыть по ⌘K командой `Подготовь к созвону по проекту «Пилот»`. В брифе есть подтверждённые решения из последней обработанной встречи, открытые задачи и заметки проекта со ссылками на источники. Бриф работает по сохранённой библиотеке без модели и календаря.
-- **Подборки и предложения.** Слева остаётся список подборок, справа открываются заметки выбранной подборки. В разделе **Предложения** раскройте тему, чтобы посмотреть связанные материалы и причины связи. Из предложенной группы заметок можно создать подборку. Если видимая подборка с таким составом уже сохранена, предложение открывает её.
-- **Граф базы знаний.** Нажмите на узел, чтобы открыть заметку или встречу. Масштаб и команды для связей доступны на холсте. С локальной моделью команда **Предложить связи** показывает пары материалов и объяснения перед применением. Добавленные ИИ связи отмечены пунктиром. Чтобы уточнить связи, попросите Джарвиса «Перестрой связи» и опишите правку. Последнюю правку ИИ можно отменить. **Автосвязи** добавляют связи в выбранной области в фоне, пока After открыт.
-- **Карточки.** После нажатия **Пример** текущая карточка остаётся раскрытой. Когда пример готов, можно прочитать его и поставить оценку. Интерфейс различает пустую колоду, отсутствие совпадений и завершённое повторение на сегодня.
-- **Списки заметок и карточек.** Заметки показывают фрагмент с совпадением, когда оно найдено в тексте. В списке карточек видны вопрос, короткий ответ и название колоды при просмотре всех колод.
-- **Сообщение об ошибке.** Повторное открытие возвращает свёрнутое окно отчёта на передний план.
+**Перед обновлением с 0.19.0** закройте After и сохраните копию всей папки библиотеки. Перед переходом со схемы 1 на схему 3 After создаст и проверит резервную копию базы. Для неё потребуется место на диске. **Версия 0.19.0 не откроет обновлённую базу.** В резервной копии нет последующих правок. Чтобы вернуться к прежнему формату с новыми правками, [экспортируйте отдельную базу схемы 1](https://github.com/starkovsavva/after/blob/v0.20.0/docs/architecture-0.20-build43.md#переход-и-возврат). Записи, файлы встреч, вложения, настройки и очередь заданий переносятся отдельно.
 
-Для Mac с Apple Silicon и macOS 15 или новее.
+### Серии встреч и собеседники
+
+- **История встреч.** Откройте **Проекты и люди → Серии**. Если раздел скрыт, включите **Задачи и проекты** в **Настройках → Возможности**. В истории проекта, человека или серии можно раскрыть конспект и заметки, проверить реплики и подписать голоса. Через **Добавить встречу…** можно привязать прошлую встречу без серии. Её ручные настройки сохранятся.
+- **Подсказки.** При записи можно связать серию с повторяющимся событием из подключённого календаря. В следующий раз After сможет выбрать серию по календарю. При записи и импорте приложение также предлагает серии по названиям прошлых встреч в той же папке.
+- **Лишние голоса.** Если в разговоре двоих появилось много меток, откройте **Транскрипт → Собеседники**, укажите двух участников и подтвердите **Пересчитать**. Потребуется локальная модель. Текст и время реплик сохранятся, прежние метки останутся в истории. Проверьте имена заново. Кнопка **Сохранить** запоминает выбор без пересчёта.
+- **Знакомый голос.** С согласия собеседника выберите его подписанный голос как образец для серии. На другой встрече той же серии в этой папке нажмите **Сравнить голоса**. Сравнение выполняется на Mac. Если After предложит имя, проверьте реплику. Имя сохранится только после подтверждения. [Как настроить серию и удалить образец](https://github.com/starkovsavva/after/blob/v0.20.0/docs/meeting-series.md)
+
+![История уроков в разделе «Проекты и люди» с конспектом и заметками](https://raw.githubusercontent.com/starkovsavva/after/v0.20.0/docs/screenshots/release-0.20.0/series.png)
+
+### Поиск, заметки и запись
+
+- **Джарвис** подбирает источники для ответа по словам и по смыслу, когда включены база знаний, Джарвис и смысловой поиск, настроены локальные модели и готов смысловой индекс. Поиск по словам доступен без модели.
+- **Поиск по встречам** на локальном диске APFS при повторном запросе обновляет индекс изменившихся встреч. После перезапуска After заново сверяет индекс с файлами.
+- **Заметки** сохраняются в фоне. При обычной правке After обновляет в базе одну заметку. Если сохранённую версию не удалось загрузить, черновик остаётся в редакторе.
+- **Запись.** Если After не удаётся извлечь дорожку микрофона, приложение сохраняет исходную запись в библиотеке. Обработку можно повторить.
+
+Сборка 47 для Mac с Apple Silicon и macOS 15 или новее. Приложение подписано локально (ad hoc), без Developer ID и нотариализации Apple.
 
 ## English
 
-Find an exact quote with Jarvis, check open tasks before a meeting, and move between related notes and meetings on the knowledge graph.
+Set a project, a speaker and a participant count once for a recurring meeting. For example, choose two people for English lessons, including yourself. If a guest joins one lesson, change the count to three for that meeting alone.
 
-- **Jarvis with ⌘K.** Search and ask questions in one panel. Try “Open the meeting about the pilot” or “Find a note about the budget.” If several items match, choose the one you want. Keyword search works without a model. From the knowledge base, ask “What did we decide about the pilot?” to get an answer with source links. For answers, enable Jarvis in **Settings → Features** and choose a summary model.
-- **Meeting briefs.** In **Projects and people**, choose a project and select **Prepare for the meeting**. You can also press ⌘K and type `Prepare me for the next meeting for project Pilot`. The brief brings together decisions backed by the latest processed meeting, open tasks, and project notes, with links to the sources. It uses your saved library and works without a model or a calendar connection.
-- **Collections and suggestions.** The collection list stays on the left while the selected notes open on the right. In **Suggestions**, expand a topic to see related materials and why they were grouped. Save a suggested note group as a collection. If a visible collection already has the same notes, the suggestion opens it.
-- **Knowledge graph.** Click a node to open a note or meeting. Zoom and link controls float over the canvas. With a local model, **Suggest links** shows proposed pairs and reasons before you apply them. AI links appear as dashed lines. Ask Jarvis to “Rebuild graph links” and describe your changes to refine a proposal. You can undo the latest AI edit. **Auto-link** adds connections in the selected scope while After is open.
-- **Flashcards.** The current card stays open after you request an **Example**. Read the example when it is ready, then rate the card. The review screen distinguishes an empty deck, no search matches, and no cards due today.
-- **Note and card lists.** Notes show a short excerpt when the search term occurs in the text. Card rows show the prompt and a short answer, plus the deck name when viewing all decks.
-- **Bug reporting.** Opening the reporter again brings its minimized window to the front.
+**Before upgrading from 0.19.0**, quit After and back up your entire library folder. After creates and verifies a database backup before migrating from schema 1 to schema 3. Allow disk space for the backup. **Version 0.19.0 cannot open the upgraded database.** The backup only includes data from before the migration. To keep later edits when going back, [export a separate schema 1 database](https://github.com/starkovsavva/after/blob/v0.20.0/docs/architecture-0.20-build43.md#переход-и-возврат) (instructions in Russian). Transfer recordings, meeting files, attachments, settings and the job queue separately.
 
-Requires a Mac with Apple Silicon and macOS 15 or later.
+### Meeting series and speakers
 
-## Скриншоты / Screenshots
+- **Meeting history.** Open **Projects and people → Series**. If the section is hidden, enable **Tasks and projects** in **Settings → Features**. Browse meetings by project, person or series, expand summaries and notes, or review excerpts and name speakers. Use **Add meeting…** to link a past meeting that has no series. Its custom settings stay in place.
+- **Suggestions.** When recording, After can select a series you linked to a recurring event on a connected calendar. For recordings and imports, it can also suggest a series based on previous meeting titles in the same folder.
+- **Extra speaker labels.** If a conversation between two people has many labels, open **Transcript → Speakers**, set the count to two and confirm **Recalculate**. This requires a local model. Text and timestamps stay intact, and previous labels remain in history. Review speaker names again. **Save** stores your choice without changing the transcript.
+- **Familiar voices.** With the speaker’s permission, choose a named voice as the reference for a series. At another meeting in the same series and folder, select **Compare voices**. After compares the recordings on your Mac. If it suggests a name, check the excerpt. The name is applied only after you confirm it.
 
-![Ответ Джарвиса со ссылками на материалы](https://raw.githubusercontent.com/starkovsavva/after/v0.19.0/docs/screenshots/release-0.19.0/jarvis.png)
+### Search, notes and recording
 
-![Бриф проекта с решениями, задачами и заметками](https://raw.githubusercontent.com/starkovsavva/after/v0.19.0/docs/screenshots/release-0.19.0/brief.png)
+- **Jarvis** combines keyword and semantic matches when finding sources for answers. Enable the knowledge base, Jarvis and semantic search, configure local models and prepare the semantic index. Keyword search works without a model.
+- **Meeting search** on local APFS volumes updates the index for changed meetings on repeat searches. After checks the index against the files again after a restart.
+- **Notes** save in the background. A regular edit updates one note in the database. If After cannot reload the saved version, your draft stays in the editor.
+- **Recording.** If After cannot extract an expected microphone track, it keeps the original recording in your library so you can retry processing.
 
-![Список подборок рядом с содержимым выбранной подборки](https://raw.githubusercontent.com/starkovsavva/after/v0.19.0/docs/screenshots/release-0.19.0/collections.png)
-
-![Предложения по связанным встречам и заметкам](https://raw.githubusercontent.com/starkovsavva/after/v0.19.0/docs/screenshots/release-0.19.0/suggestions.png)
-
-![Граф сохранённых связей между встречами и заметками](https://raw.githubusercontent.com/starkovsavva/after/v0.19.0/docs/screenshots/release-0.19.0/graph.png)
+Build 47 requires a Mac with Apple Silicon and macOS 15 or later. The app uses an ad hoc signature and has no Developer ID signature or Apple notarization.
 </description>
-      <posle:sourceRevision>101926b6d783d185e0767742677024d78c912afe</posle:sourceRevision>
-      <posle:archiveSHA256>5a0ff402b7e0cf5cd2b2de6baad291eb1058173209cd00a8d6ac673a071d8188</posle:archiveSHA256>
-      <posle:sourceSHA256>52c860e2ddce9b9ffceb20aa86f2854c318927af2a4473c06212cc8717fd0f3c</posle:sourceSHA256>
-      <posle:packageSHA256>fc4b808f9e3a2c45b42fcaf251491d709578833e45e16b7fd3a35d6731842259</posle:packageSHA256>
-      <enclosure url="https://github.com/starkovsavva/after/releases/download/v0.19.0/After-Mac-AppleSilicon.zip" sparkle:edSignature="QSDst0k2Z0e+VENmcCIe58pPIu64kKNs81EDXtI242UsqlChUU7yqrT3SrJ/o2P6W1t1/yqSCLZ/2GmCedf1Dw==" length="32710348" type="application/octet-stream" />
+      <posle:sourceRevision>3ca0822c0076394e167e286a373d90ff37db6c07</posle:sourceRevision>
+      <posle:archiveSHA256>bd09667024ab7e301fdd36bf3cfb8508c7c8d56de0d2ccd73ec8f414a7bde3f8</posle:archiveSHA256>
+      <posle:sourceSHA256>289e01236b9ea61416c1813258173e0c366142c3a79ca14bb478bce2fe749d48</posle:sourceSHA256>
+      <posle:packageSHA256>8ac991ed2c8dbae0f33d78088be25de3ffaaa0dee5c5afebc251ad1a774b9298</posle:packageSHA256>
+      <enclosure url="https://github.com/starkovsavva/after/releases/download/v0.20.0/After-Mac-AppleSilicon.zip" sparkle:edSignature="W2mx+WVivO745rLES/8tpgtlEyug41R6QErUYhuoD77KaomYmSxouWtgvkk2SzLo1PANgcJDz3TDftMeB0JqAA==" length="33923030" type="application/octet-stream" />
     </item>
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: 8pjVkYOzEhwJZ+bWPtKjKVRtZt5NO/yJOOpIqnFH0yt3R8pYIgS6vBofKBIhvM3HmS94gg5ByB4OUYSbhxvfCg==
-length: 9073
+edSignature: kBYTHSbmqhcgG7Wm+WoA6XnwTbN8VW3buVA7Z43qW4xiV6wiYb9tKu8uBulP2k/aR03DfoufW/Pt3Rf1TghiBQ==
+length: 10146
 -->
