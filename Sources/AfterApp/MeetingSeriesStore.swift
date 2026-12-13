@@ -59,11 +59,13 @@ extension AppStore {
         return saved
     }
 
-    func saveMeetingSeries(_ series: MeetingSeries) throws {
+    func saveMeetingSeries(_ series: MeetingSeries, clearCalendarKey: Bool = false) throws {
         guard !isTerminating else { throw CancellationError() }
         let input = try JSONSerialization.jsonObject(with: JSONEncoder().encode(series))
+        var arguments: [String: Any] = ["series": input]
+        if clearCalendarKey { arguments["clearCalendarKey"] = true }
         let saved = try RustBridge.shared.get().request(root: root, command: "series-save",
-            arguments: ["series": input], as: MeetingSeries.self)
+            arguments: arguments, as: MeetingSeries.self)
         notes.workspace.meetingSeries = notes.workspace.meetingSeries.filter { $0.id != saved.id } + [saved]
     }
 

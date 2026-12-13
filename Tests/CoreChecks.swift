@@ -56,8 +56,98 @@ struct CoreChecks {
         print("PASS: deterministic knowledge graph packing and dense-node separation")
     }
 
+    private static func checkMeetingSeriesHistory() {
+        let lessons = MeetingSeries(name: "Практика", person: "Мария", speakerCount: 2, revision: 4)
+        let other = MeetingSeries(name: "Группа", person: lessons.person, speakerCount: 5, revision: 2)
+        let folder = LibraryFolder(id: "study", name: "Учёба")
+        let title = "Английский B2"
+        func meeting(_ id: String, _ title: String, at date: Double, status: String = "ready") -> Meeting {
+            var value = Meeting(title: title, source: "source.wav", status: status)
+            value.id = id
+            value.createdAt = date
+            return value
+        }
+        func context(_ meeting: Meeting, series: MeetingSeries?) -> MeetingContext {
+            var value = MeetingContext(meetingID: meeting.id, folderID: folder.id, person: lessons.person, revision: 2)
+            value.seriesID = series?.id
+            return value
+        }
+        let first = meeting("first", "  2026-09-10  АНГЛИЙСКИЙ\t B2 ", at: 10, status: "imported")
+        let second = meeting("second", "Английский B2_2026-09-14_12-30-45", at: 20, status: "transcribed")
+        let third = meeting("third", title, at: 30)
+        var workspace = NotesWorkspace(contexts: [context(first, series: lessons), context(second, series: lessons)],
+                                       folders: [folder])
+        workspace.meetingSeries = [other, lessons]
+        workspace.contexts[1].speakerCount = 3
+        func match(_ title: String, _ meetings: [Meeting], in workspace: NotesWorkspace, folderID: String?) -> MeetingSeries? {
+            MeetingSeriesHistory.match(title: title, folderID: folderID, meetings: meetings, workspace: workspace)
+        }
+        let history = [second, first]
+        for input in [title, "английский\u{a0}B2", "Английский B2 13:45", "20.15.00_Английский B2",
+                      "2026-10-15 18-40 — Английский B2", "Английский B2 - 2026-12-24"] {
+            expect(match(input, history, in: workspace, folderID: folder.id) == lessons,
+                   "full normalized title suggests the actual series, preserving its revision and count despite a one-off guest")
+        }
+        for input in ["Английский", "B2", "Английский B1", "Английский B2 2026", "Английский B2 10-12",
+                      "Английский B2 10.12", "Английский B2 25:00", "Английский B2x", lessons.name, lessons.person] {
+            expect(match(input, history, in: workspace, folderID: folder.id) == nil,
+                   "prefixes, names, different course numbers and ambiguous time fragments never imply membership")
+        }
+        expect(match(title, [first], in: workspace, folderID: folder.id) == nil,
+               "a deleted meeting's surviving context cannot count as evidence")
+        expect(match(title, [first, first], in: workspace, folderID: folder.id) == nil, "distinct meeting IDs are required")
+        expect(match(title, history, in: workspace, folderID: nil) == nil, "root does not include folders")
+        for status in ["recording", "processing", "deleted"] {
+            var excluded = second
+            excluded.status = status
+            expect(match(title, [first, excluded], in: workspace, folderID: folder.id) == nil,
+                   "only available completed recordings are eligible")
+        }
+        var cards = second
+        cards.libraryKind = "cards"
+        expect(match(title, [first, cards], in: workspace, folderID: folder.id) == nil, "card imports are not meetings")
+        var stale = workspace
+        stale.meetingSeries = [other]
+        expect(match(title, history, in: stale, folderID: folder.id) == nil, "missing series cannot be replaced by a person match")
+        stale = workspace
+        stale.folders = []
+        expect(match(title, history, in: stale, folderID: folder.id) == nil, "a removed folder cannot offer a suggestion")
+
+        var conflict = workspace
+        conflict.contexts.append(context(third, series: other))
+        expect(match(title, [first, third, second], in: conflict, folderID: folder.id) == nil,
+               "conflicting series block a majority vote")
+        conflict.contexts[2].folderID = nil
+        expect(match(title, history + [third], in: conflict, folderID: folder.id) == lessons,
+               "a different folder cannot influence the result")
+        conflict.contexts[2] = context(third, series: nil)
+        expect(match(title, history + [third], in: conflict, folderID: folder.id) == nil,
+               "an unlinked recent meeting vetoes a stale suggestion regardless of input order")
+        var earlier = third
+        earlier.createdAt = first.createdAt
+        expect(match(title, history + [earlier], in: conflict, folderID: folder.id) == nil,
+               "a tie with the last opt-out does not count as a fresh assignment")
+        earlier.createdAt = 1
+        expect(match(title, history + [earlier], in: conflict, folderID: folder.id) == lessons,
+               "two later assignments establish fresh evidence")
+        for index in workspace.contexts.indices { workspace.contexts[index].folderID = nil }
+        expect(match(title, history, in: workspace, folderID: nil) == lessons, "root meetings match within the base library")
+        expect(match(title, history + [third], in: workspace, folderID: nil) == nil,
+               "an unassigned recording with no context also breaks the streak at the root")
+
+        for generic in ["", "  ", "Встреча", "Zoom_0", "Recording 2026-02-15", "Новая запись", "Google Meet",
+                        "Без названия", "Meeting Dec 12, 2026 at 6:00 PM", "Встреча 12 дек. 2026 г., 18:00", "2026-12-12 18:00"] {
+            var pair = history
+            for index in pair.indices { pair[index].title = generic }
+            expect(match(generic, pair, in: workspace, folderID: nil) == nil,
+                   "repeated generic and generated titles must not create suggestions")
+        }
+        print("PASS: exact title and folder-scoped meeting series history, exclusions, opt-outs and one-off guests")
+    }
+
     static func main() throws {
         checkKnowledgeGraphLayout()
+        checkMeetingSeriesHistory()
         // Swift String equality treats canonically equivalent Unicode as equal;
         // the Rust profile guard and fingerprints compare the actual bytes.
         let unicodeJSON = ["text": "й ё café и\u{306} е\u{308} e\u{301} 🧑🏽‍💻 𐐷 \" \\ / \n\t\u{0}", "й": "ё"]

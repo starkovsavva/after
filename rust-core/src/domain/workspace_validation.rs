@@ -3,6 +3,7 @@ use super::workspace::{CapturedNote, NotesWorkspace};
 use anyhow::{ensure, Context, Result};
 use unicode_normalization::UnicodeNormalization;
 pub(crate) const INVALID_PLAN: &str = "Проверьте параметры серии и встречи.";
+pub(crate) const INVALID_CALENDAR_LINK: &str = "Проверьте привязку серии к календарю.";
 pub(crate) const SERIES_CONFLICT: &str = "Серия изменилась или удалена. Обновите список.";
 pub(crate) const COUNT_ERROR: &str =
     "Выберите автоматическое определение или укажите от 1 до 100 участников.";
@@ -159,6 +160,7 @@ fn validate_speaker_plans(data: &NotesWorkspace) -> Result<()> {
     ensure!(data.meeting_series.len() <= MAX_NOTES, INVALID_PLAN);
     let mut ids = std::collections::HashSet::new();
     let mut names = std::collections::HashSet::new();
+    let mut calendar_keys = std::collections::HashSet::new();
     for series in &data.meeting_series {
         ensure!(
             uuid::Uuid::parse_str(&series.id)
@@ -168,6 +170,16 @@ fn validate_speaker_plans(data: &NotesWorkspace) -> Result<()> {
             INVALID_PLAN
         );
         ensure!(series.speaker_count <= 100, COUNT_ERROR);
+        if let Some(key) = &series.calendar_key {
+            ensure!(
+                key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                INVALID_CALENDAR_LINK
+            );
+            ensure!(
+                calendar_keys.insert(key),
+                "Это событие календаря уже связано с другой серией."
+            );
+        }
         ensure!(
             !series.name.trim().is_empty()
                 && [&series.name, &series.project, &series.person].iter()

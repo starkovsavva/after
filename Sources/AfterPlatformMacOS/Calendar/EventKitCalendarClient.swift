@@ -163,9 +163,17 @@ private enum EventKitCalendarValues {
             events = store.events(matching: predicate).compactMap { event in
                 guard let id = event.eventIdentifier, let start = event.startDate, let end = event.endDate,
                       let calendar = event.calendar else { return nil }
-                return CalendarReadSnapshot.Event(id: id, title: event.title ?? L("Без названия"), start: start, end: end,
+                // EventKit shares the external identifier across a recurrence, including detached
+                // occurrences. Ordinary agenda reads don't need attendee or series information.
+                let recurring = request.forRecording && (event.hasRecurrenceRules || event.isDetached)
+                let declined = request.forRecording && event.attendees?.contains {
+                    $0.isCurrentUser && $0.participantStatus == .declined
+                } == true
+                return CalendarReadSnapshot.Event(id: id, title: event.title ?? (request.forRecording ? "" : L("Без названия")), start: start, end: end,
                     allDay: event.isAllDay, calendarID: calendar.calendarIdentifier,
-                    writable: calendar.allowsContentModifications && !event.hasRecurrenceRules, marker: event.url)
+                    writable: calendar.allowsContentModifications && !event.hasRecurrenceRules, marker: event.url,
+                    recurringID: recurring ? event.calendarItemExternalIdentifier : nil,
+                    cancelled: event.status == .canceled, declined: declined)
             }
         }
         return CalendarReadSnapshot(sources: sources, events: events,

@@ -11,7 +11,7 @@ import AfterCore
 import SwiftUI
 
 /// Exercises the real settings store and native recording controls against an
-/// empty disposable fixture. It never calls the recorder or enumerates devices.
+/// empty disposable fixture. It never starts physical capture or opens EventKit.
 @MainActor
 enum RecordingNativeChecks {
     static func run() async throws {
@@ -120,7 +120,147 @@ enum RecordingNativeChecks {
         print("PASS: 560 px native dialog fits both densities at largest text size; stale display preference cannot block Start")
         try await folderProfiles(root: root)
         try await seriesIntake(root: root)
-        print("7 native recording groups passed")
+        try await seriesSuggestions(root: root)
+        print("8 native recording groups passed")
+    }
+
+    @MainActor private final class LessonCalendar {
+        let now = Date()
+        var occurrence = 1
+        var available = true
+        var reads = 0
+        var client: CalendarReadClient {
+            CalendarReadClient(authorizationStatus: { .fullAccess }, requestAccess: {
+                throw AppError.message("Unexpected calendar authorization request")
+            }, read: { request in
+                if request.forRecording { self.reads += 1 }
+                let event = CalendarReadSnapshot.Event(id: "lesson-\(self.occurrence)",
+                    title: self.occurrence == 1 ? "Английский по средам" : "Разговорная практика",
+                    start: self.now.addingTimeInterval(-120 * Double(self.occurrence)),
+                    end: self.now.addingTimeInterval(1800), allDay: false, calendarID: "lessons",
+                    writable: false, marker: nil, recurringID: "private-recurrence")
+                return CalendarReadSnapshot(sources: [.init(id: "lessons", title: "Test", account: "local",
+                    writable: false, red: 0, green: 0, blue: 1, alpha: 1)],
+                    events: self.available ? [event] : [], defaultCalendarID: nil)
+            })
+        }
+    }
+
+    private static func seriesSuggestions(root: URL) async throws {
+        let calendar = LessonCalendar(), recorder = ProfileRecorder()
+        let app = AppStore(preview: true, recorder: recorder, calendarReadClient: calendar.client) { job, _, _ in
+            guard ["finalize", "transcribe"].contains(job.kind) else { throw AppError.message("Unexpected calendar job") }
+            return WorkerEvent(event: "done", message: "Synthetic speech executor")
+        }
+        app.settings.features.calendar = true
+        app.calendar.setFeatureEnabled(true, tasksEnabled: false)
+        await app.calendar.connect()
+        app.folderSelection = nil
+        app.settings.recordVideo = false; app.settings.recordSystemAudio = false
+        app.settings.speechMode = "local"; app.settings.autoSummary = false
+        app.settings.diarization = true; app.settings.speakerCount = 4; app.runtimeReady = true
+        let lesson = MeetingSeries(name: "С Анной", project: "English", person: "Анна", speakerCount: 2)
+        try app.saveMeetingSeries(lesson)
+        let first = NativeHost(AnyView(RecordView().environmentObject(app)), height: 680)
+        defer { first.close() }
+        try await settle(first) { node("record.start", in: first) != nil && calendar.reads > 0 }
+        try expect(node("record.series.suggestion", in: first) == nil, "An unrelated series was guessed")
+        try await NativePickerChecks.select(title: "С Анной · English · Анна", identifier: "record.series", in: [first.view])
+        try await settle(first) { node("record.series.remember", in: first) != nil }
+        try expect(node("record.series.remember", in: first)?.press() == true, "Cannot opt in to a calendar link")
+        try await settle(first) { node("record.start", in: first)?.isEnabled == true }
+        try expect(!app.meetingSeries.contains { $0.calendarKey != nil }, "A link was saved before capture")
+        try expect(node("record.start", in: first)?.press() == true, "Cannot start the first lesson")
+        try await settle(first) { app.isRecording || app.error != nil }
+        let id = try required(app.captureMeetingID, app.error ?? "First lesson did not start")
+        let plan = try app.currentSpeakerPlan(for: id)
+        let linked = try required(plan.series, "Missing initial series")
+        try expect(linked.id == lesson.id && linked.calendarKey?.count == 64 && plan.context.person == "Анна",
+                   "The link and the speaker plan were not committed together")
+        let serialized = String(decoding: try JSONEncoder().encode(linked), as: UTF8.self)
+        try expect(!serialized.contains("private-recurrence") && !serialized.contains("по средам") &&
+                   app.meetings.first { $0.id == id }?.title.contains("по средам") == false, "Calendar data leaked")
+        await app.stopRecording(finalize: false)
+        first.close()
+
+        calendar.occurrence = 2
+        let next = NativeHost(AnyView(RecordView().environmentObject(app)), height: 680)
+        defer { next.close() }
+        try await settle(next) { node("record.series.suggestion", in: next)?.text.contains("Разговорная практика") == true }
+        try assertVisibleControls(next, identifiers: ["record.series", "series.count", "record.series.suggestion",
+                                                     "record.series.reset", "record.start"])
+        let seriesFrame = try required(node("record.series", in: next), "Series control missing").frame
+        let countFrame = try required(node("series.count", in: next), "Count control missing").frame
+        try expect(abs(seriesFrame.midY - countFrame.midY) < 3 && seriesFrame.maxX < countFrame.minX,
+                   "The suggested series and its count should share one row without overlap")
+        try snapshot(next.view, root.appendingPathComponent("record-calendar.png"))
+        try expect(node("record.start", in: next)?.press() == true, "Cannot accept the automatic selection")
+        try await settle(next) { app.isRecording || app.error != nil }
+        let second = try required(app.captureMeetingID, app.error ?? "Next occurrence did not start")
+        await app.stopRecording()
+        try expect(app.jobs.jobs.contains { $0.objectID == second && $0.kind == "transcribe" &&
+            $0.config.extra == ["--speakers", "2"] && $0.state == "succeeded" }, "Automatic selection did not reach ASR")
+        next.close()
+
+        let dismiss = NativeHost(AnyView(RecordView().environmentObject(app)), height: 680)
+        defer { dismiss.close() }
+        try await settle(dismiss) { node("record.series.reset", in: dismiss) != nil }
+        try expect(node("record.series.reset", in: dismiss)?.press() == true, "Cannot decline the suggestion")
+        try await settle(dismiss) { node("record.series.suggestion", in: dismiss) == nil }
+        dismiss.close()
+        app.folderSelection = try required(app.notes.folders.first, "No alternate folder").id
+        let manual = NativeHost(AnyView(RecordView().environmentObject(app)), height: 680)
+        defer { manual.close() }
+        try await settle(manual) { node("record.series", in: manual)?.text == "Без серии" }
+        let popup = try required(node("record.series", in: manual)?.object as? NSPopUpButton, "Native series menu missing")
+        let menu = try required(popup.menu, "Series menu items missing")
+        try expect(menu.item(at: 0)?.title == "Без серии", "Missing default series option")
+        menu.performActionForItem(at: 0)
+        let readsBeforeMove = calendar.reads
+        try await chooseFolder("Без папки · настройки приложения", in: manual)
+        try await settle(manual) { calendar.reads > readsBeforeMove }
+        try expect(node("record.series.suggestion", in: manual) == nil && node("record.series", in: manual)?.text == "Без серии",
+                   "A late read overrode a manual selection of the already checked No series option")
+        manual.close()
+        app.folderSelection = nil
+        let current = await app.calendar.recordingEvent(at: Date(), folderID: nil)
+        let suggested = try required(app.suggestSeries(title: "", folderID: nil, event: current), "Lost calendar link")
+        calendar.available = false
+        await app.startRecording(systemAudio: false, title: "", destination:
+            RecordingDestination(folderID: nil, series: linked, suggestion: suggested))
+        try expect(app.error != nil && recorder.startCount == 2 && !app.isRecording, "Stale event started capture")
+        app.error = nil
+        calendar.available = true
+        let other = MeetingSeries(name: "Команда", project: "Backend", speakerCount: 5)
+        try app.saveMeetingSeries(other)
+        let team = try required(app.meetingSeries.first { $0.id == other.id }, "No team series")
+        for day in 1...2 {
+            await app.startRecording(systemAudio: false, title: "Backend sync 2026-10-0\(day)",
+                destination: RecordingDestination(folderID: nil, series: team, speakerCount: day == 2 ? 6 : nil))
+            try expect(app.isRecording, "Missing history fixture")
+            await app.stopRecording(finalize: false)
+        }
+        try expect(app.suggestSeries(title: "Backend sync", folderID: nil, event: current) == nil,
+                   "A conflicting title and calendar link must not decide for the user")
+        let reads = calendar.reads
+        let source = root.appendingPathComponent("Backend sync 2026-10-03.wav")
+        try SourcePlaybackNativeChecks.silentWAV().write(to: source)
+        let host = NativeHost(AnyView(Color.clear.modifier(MeetingImportPresentation(store: app))), height: 480)
+        defer { host.close() }
+        app.importFile(source)
+        try await settle(host) { node("import.series.suggestion", in: host) != nil }
+        try expect(node("import.confirm", in: host)?.press() == true, "Cannot accept the import suggestion")
+        try await settle(host) { app.jobs.jobs.contains { $0.kind == "transcribe" && $0.config.extra == ["--speakers", "5"] && !$0.active } || app.error != nil }
+        let imported = try required(app.meetings.first { $0.title == "Backend sync 2026-10-03" }, app.error ?? "Import missing")
+        try expect(calendar.reads == reads && app.notes.context(for: imported.id).seriesID == team.id &&
+            app.notes.context(for: imported.id).speakerCount == nil, "Import used today's calendar or inherited a guest")
+        var unlinked = linked
+        unlinked.calendarKey = nil
+        try app.saveMeetingSeries(unlinked, clearCalendarKey: true)
+        try expect(try app.currentSpeakerPlan(for: id).series?.calendarKey == nil &&
+                   app.suggestSeries(title: "", folderID: nil, event: current) == nil, "Link survived explicit removal")
+        await app.jobs.shutdown()
+        print("PASS: recurring lesson opt-in, next occurrence queues two speakers, decline and stale cancellation, filename history, unlink")
     }
 
     private static func seriesIntake(root: URL) async throws {

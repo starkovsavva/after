@@ -2,7 +2,9 @@
 //! Only speaker count is inherited. Project/person are editable snapshots.
 use super::{bumped, directory, ensure_meeting, load, lock, persist, valid_id};
 use crate::domain::workspace::{MeetingContext, MeetingSeries, NotesWorkspace};
-use crate::domain::workspace_validation::{COUNT_ERROR, INVALID_PLAN, SERIES_CONFLICT};
+use crate::domain::workspace_validation::{
+    COUNT_ERROR, INVALID_CALENDAR_LINK, INVALID_PLAN, SERIES_CONFLICT,
+};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -18,6 +20,8 @@ enum Request {
     SpeakerPlanSave(PlanEdit),
     SeriesSave {
         series: MeetingSeries,
+        #[serde(default, rename = "clearCalendarKey")]
+        clear_calendar_key: bool,
     },
     SeriesDelete {
         id: String,
@@ -63,13 +67,25 @@ fn resolve(data: &NotesWorkspace, meeting_id: &str) -> Plan {
     Plan { context, series }
 }
 
-fn save_series(data: &mut NotesWorkspace, mut series: MeetingSeries) -> Result<MeetingSeries> {
+fn save_series(
+    data: &mut NotesWorkspace,
+    mut series: MeetingSeries,
+    clear_calendar_key: bool,
+) -> Result<MeetingSeries> {
+    ensure!(
+        !clear_calendar_key || (series.revision != 0 && series.calendar_key.is_none()),
+        INVALID_CALENDAR_LINK
+    );
     series.id.make_ascii_lowercase();
     series.name = series.name.trim().into();
     series.project = series.project.trim().into();
     series.person = series.person.trim().into();
     if let Some(old) = data.meeting_series.iter_mut().find(|s| s.id == series.id) {
         ensure!(old.revision == series.revision, SERIES_CONFLICT);
+        // Editors predating calendar links omit the key on every save.
+        if !clear_calendar_key && series.calendar_key.is_none() {
+            series.calendar_key.clone_from(&old.calendar_key);
+        }
         series.revision = bumped(series.revision)?;
         *old = series.clone();
     } else {
@@ -110,7 +126,7 @@ fn save_plan(data: &mut NotesWorkspace, edit: PlanEdit) -> Result<Plan> {
                     || (draft.revision == 0 && edit.series_revision.is_none()),
                 SERIES_CONFLICT
             );
-            Some(save_series(data, draft)?)
+            Some(save_series(data, draft, false)?)
         }
         (None, Some(_)) => anyhow::bail!(INVALID_PLAN),
     };
@@ -196,7 +212,10 @@ pub(super) fn dispatch(root: &Path, value: &Value) -> Result<Value> {
             ensure_meeting(root, Some(&edit.meeting_id))?;
             serde_json::to_value(save_plan(&mut data, edit)?)?
         }
-        Request::SeriesSave { series } => serde_json::to_value(save_series(&mut data, series)?)?,
+        Request::SeriesSave {
+            series,
+            clear_calendar_key,
+        } => serde_json::to_value(save_series(&mut data, series, clear_calendar_key)?)?,
         Request::SeriesDelete { id, revision } => {
             let count = delete_series(&mut data, &id, revision)?;
             json!({"deleted": true, "unlinkedMeetings": count})

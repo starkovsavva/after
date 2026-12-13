@@ -135,6 +135,8 @@ public struct MeetingSeries: Codable, Identifiable, Hashable, Sendable {
     public var project: String
     public var person: String
     public var speakerCount: Int
+    /// Opaque folder-scoped fingerprint, never an EventKit identifier or title.
+    public var calendarKey: String?
     public var revision: Int
 
     public init(id: String = UUID().uuidString.lowercased(), name: String, project: String = "",

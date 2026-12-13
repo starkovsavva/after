@@ -52,6 +52,10 @@ struct MeetingSeriesLibrary: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text(item.name).font(AppTypography.heading).lineLimit(2)
+                    if item.calendarKey != nil {
+                        Image(systemName: "calendar").foregroundStyle(Ink.secondaryText)
+                            .accessibilityLabel(L("Связано с повторяющимся событием")).help(L("Связано с повторяющимся событием"))
+                    }
                     Spacer()
                     Button(L("Изменить")) { editing = item }.accessibilityIdentifier("series.edit." + item.id)
                     Button(role: .destructive) { pendingDelete = item } label: { Image(systemName: "trash") }
@@ -92,6 +96,15 @@ private struct SeriesSheet: View {
         VStack(alignment: .leading, spacing: 16) {
             Text(original.revision == 0 ? L("Новая серия") : L("Изменить серию")).font(AppTypography.modalTitle)
             SeriesFields(series: $draft)
+            if let key = original.calendarKey {
+                Toggle(L("Выбирать эту серию по календарю"), isOn: Binding(
+                    get: { draft.calendarKey != nil }, set: { draft.calendarKey = $0 ? key : nil }))
+                    .accessibilityIdentifier("series.calendar.link")
+                if draft.calendarKey == nil {
+                    Text(L("После сохранения привязка исчезнет. Прошлые встречи сохранятся."))
+                        .font(AppTypography.caption).foregroundStyle(.secondary)
+                }
+            }
             HStack {
                 Text(L("Участников, включая вас"))
                 Spacer()
@@ -105,7 +118,10 @@ private struct SeriesSheet: View {
                 Spacer()
                 Button(L("Отмена")) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(L("Сохранить")) {
-                    do { try app.saveMeetingSeries(draft); dismiss() }
+                    do {
+                        try app.saveMeetingSeries(draft, clearCalendarKey: original.calendarKey != nil && draft.calendarKey == nil)
+                        dismiss()
+                    }
                     catch { failure = error.localizedDescription; app.notes.reload() }
                 }.accessibilityIdentifier("series.commit").keyboardShortcut(.defaultAction)
                     .disabled(draft == original || draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || app.isTerminating)

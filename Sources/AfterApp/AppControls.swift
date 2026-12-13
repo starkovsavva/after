@@ -51,19 +51,22 @@ struct AfterCompactPicker<Value: Hashable>: View {
     var showsLabel = true
     var maxWidth: CGFloat = 300
     var searchable = false
+    var acceptsReselection = false
     var identifier: String?
     @State private var showingSearch = false
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.colorScheme) private var colorScheme
 
     init(_ title: String, selection: Binding<Value>, options: [AfterPickerOption<Value>],
-         showsLabel: Bool = true, maxWidth: CGFloat = 300, searchable: Bool = false, identifier: String? = nil) {
+         showsLabel: Bool = true, maxWidth: CGFloat = 300, searchable: Bool = false,
+         acceptsReselection: Bool = false, identifier: String? = nil) {
         self.title = title
         _selection = selection
         self.options = options
         self.showsLabel = showsLabel
         self.maxWidth = maxWidth
         self.searchable = searchable
+        self.acceptsReselection = acceptsReselection
         self.identifier = identifier
     }
 
@@ -91,7 +94,7 @@ struct AfterCompactPicker<Value: Hashable>: View {
                 }
         } else {
             AfterNativePicker(title: title, selection: $selection, options: options,
-                              maxWidth: maxWidth, identifier: identifier ?? title)
+                              maxWidth: maxWidth, acceptsReselection: acceptsReselection, identifier: identifier ?? title)
                 .fixedSize(horizontal: true, vertical: false)
                 .shadow(color: .black.opacity(isEnabled ? (colorScheme == .dark ? 0.20 : 0.08) : 0), radius: 2, y: 1)
         }
@@ -114,6 +117,7 @@ private struct AfterNativePicker<Value: Hashable>: NSViewRepresentable {
     @Binding var selection: Value
     let options: [AfterPickerOption<Value>]
     let maxWidth: CGFloat
+    let acceptsReselection: Bool
     let identifier: String
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.colorSchemeContrast) private var contrast
@@ -133,7 +137,9 @@ private struct AfterNativePicker<Value: Hashable>: NSViewRepresentable {
             guard let view, view.isEnabled, isEnabled,
                   let entry = item.representedObject as? AfterNativePickerValue<Value>,
                   options.contains(where: { $0.value == entry.value && $0.isEnabled }) else { return false }
-            if selection != entry.value { selection = entry.value }
+            // Confirming an already checked option can pin a manual choice
+            // while a suggestion is still loading.
+            if acceptsReselection || selection != entry.value { selection = entry.value }
             // Some settings reject a change while a protected draft is open.
             return selection == entry.value
         }

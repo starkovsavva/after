@@ -358,3 +358,5 @@ fn concurrent_series_editors_publish_only_the_winning_meeting() {
     assert_eq!(list["meetingSeries"], json!([winner["series"]]));
     assert_eq!(winner["series"]["project"], winner["context"]["meetingID"]);
 }
+
+mod calendar;

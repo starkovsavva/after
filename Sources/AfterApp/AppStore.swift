@@ -218,6 +218,7 @@ final class AppStore: ObservableObject {
     }
 
     init(preview: Bool = false, recorder: (any MeetingRecordingBackend)? = nil,
+         calendarReadClient: CalendarReadClient? = nil,
          executor: JobCoordinator.Executor? = nil, platform: ApplicationMediaServices? = nil) {
         #if DEBUG
         ReleasePreviewFixtures.preflightDataRoot()
@@ -245,7 +246,8 @@ final class AppStore: ObservableObject {
             for feature in AppFeature.allCases { value[feature] = value[feature] || effective[feature] }
             return value
         }
-        calendar = CalendarStore(root: dataRoot, preview: preview, featureEnabled: initialFeatures.calendar, tasksEnabled: initialFeatures.tasks)
+        calendar = CalendarStore(root: dataRoot, preview: preview, featureEnabled: initialFeatures.calendar,
+                                 tasksEnabled: initialFeatures.tasks, readClient: calendarReadClient)
         trackerSync = TrackerSyncCoordinator(root: dataRoot)
         do {
             try FileManager.default.createDirectory(at: root.appendingPathComponent("meetings"), withIntermediateDirectories: true,
@@ -626,6 +628,11 @@ final class AppStore: ObservableObject {
         }
         let destination = destination ?? RecordingDestination(folderID: folderSelection)
         guard validateSeriesChoice(destination) else { return }
+        let fileTitle = source.deletingPathExtension().lastPathComponent
+        guard destination.calendarEvent == nil, validIntake(destination, title: fileTitle) else {
+            error = L("Подсказка изменилась. Выберите серию при повторном импорте.")
+            return
+        }
         canCancelJob = false
         busy = true; progress = -1; progressText = L("Сохраняю запись…"); error = nil
         let focus = ""
@@ -647,7 +654,7 @@ final class AppStore: ObservableObject {
                 folderSelection = notes.context(for: meeting.id).folderID; libraryFilter = ""
                 reloadLibrary(); librarySection = "meetings"; selection = meeting.id; tab = "transcript"; loadSelection()
                 guard assigned else { error = L("Запись сохранена без папки. Выберите папку перед обработкой."); return }
-                guard applyInitialSeries(destination, to: meeting.id) else { return }
+                guard applyInitialSeries(destination, to: meeting.id, title: fileTitle) else { return }
                 applyDefaultNoteTemplate(to: meeting.id)
                 guard !isTerminating else { return }
                 if runtimeReady { await processMeeting(meeting.id) }

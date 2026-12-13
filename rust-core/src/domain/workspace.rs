@@ -110,6 +110,9 @@ pub struct MeetingSeries {
     pub name: String,
     pub project: String,
     pub person: String,
+    /// SHA-256 of the scoped recurring event. No raw calendar identifiers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar_key: Option<String>,
     /// Zero means automatic detection. A positive count includes the user.
     pub speaker_count: u8,
     pub revision: u64,

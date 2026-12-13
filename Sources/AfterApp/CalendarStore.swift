@@ -31,6 +31,27 @@ struct CalendarAgendaEvent: Identifiable {
     var taskID: String?
 }
 
+/// A short-lived local selection. Only the scoped, hashed series key may be retained.
+struct RecordingCalendarEvent: Equatable, Sendable {
+    let title: String
+    let key: String?
+    let start: Date
+    let end: Date
+    fileprivate let occurrenceID: String
+    fileprivate let calendarID: String
+    fileprivate let folderID: String?
+    fileprivate let revision: Int
+    fileprivate let checkedAt: Date
+    fileprivate let validUntil: Date
+
+    // A second lookup of the same occurrence has a new validity window.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.occurrenceID == rhs.occurrenceID && lhs.calendarID == rhs.calendarID && lhs.folderID == rhs.folderID
+            && lhs.title == rhs.title && lhs.key == rhs.key && lhs.start == rhs.start && lhs.end == rhs.end
+            && lhs.revision == rhs.revision
+    }
+}
+
 struct CalendarTaskLink: Codable, Identifiable, Equatable {
     var id = UUID().uuidString.lowercased()
     var taskID: String
@@ -157,7 +178,10 @@ final class CalendarStore: ObservableObject {
     @Published private(set) var requesting = false
     @Published private(set) var lastRefreshed: Date?
     @Published var selectedCalendarID = ""
-    @Published private(set) var visibleCalendarIDs: Set<String>? = nil
+    @Published private(set) var visibleCalendarIDs: Set<String>? = nil {
+        didSet { if oldValue != visibleCalendarIDs { recordingEventRevision += 1 } }
+    }
+    @Published private(set) var recordingEventRevision = 0
     let preview: Bool
     var canConnect: Bool { featureEnabled && readClient != nil }
     private let root: URL
@@ -324,6 +348,7 @@ final class CalendarStore: ObservableObject {
         refreshing = false; pendingRefresh = false; refreshedRequest = nil; readingRequest = nil
         eventChanges?.cancel(); eventChanges = nil
         connected = false; calendars = []; events = []; eventStore = nil
+        recordingEventRevision += 1
     }
 
     private func activate() {
@@ -331,8 +356,10 @@ final class CalendarStore: ObservableObject {
         // Preview fixtures inject an inert client. They must never create EventKit.
         if !preview, eventStore == nil { eventStore = makeWriteClient() }
         connected = true; permissionDenied = false; error = nil
+        recordingEventRevision += 1
         if !preview, eventChanges == nil {
             eventChanges = eventStore?.observeChanges { [weak self] in
+                self?.recordingEventRevision += 1
                 self?.refreshLinkedTasks()
                 self?.refresh()
             }
@@ -425,6 +452,67 @@ final class CalendarStore: ObservableObject {
                 writable: event.writable,
                 taskID: links.first { $0.isCanonicalEvent(identifier: event.id, url: event.marker) }?.taskID)
         }.sorted { $0.start == $1.start ? $0.title < $1.title : $0.start < $1.start }
+    }
+
+    private var canReadRecordingEvent: Bool {
+        featureEnabled && connected && preferences.enabled && !preferenceLoadFailed
+            && visibleCalendarIDs?.isEmpty != true && authorizationStatus == .fullAccess
+    }
+
+    private static func recordingSeriesKey(_ event: CalendarReadSnapshot.Event, folderID: String?) -> String? {
+        guard let id = event.recurringID, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        // An ordered JSON tuple keeps nil distinct from a literal folder ID and
+        // cannot alias adjacent identifiers that happen to contain separators.
+        let tuple: [String?] = ["after.recording.v1", folderID, event.calendarID, id]
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        guard let bytes = try? encoder.encode(tuple) else { return nil }
+        return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Leave the visible agenda, permission state and task synchronisation untouched.
+    func recordingEvent(at now: Date, folderID: String?) async -> RecordingCalendarEvent? {
+        guard !Task.isCancelled, now.timeIntervalSince1970.isFinite, canReadRecordingEvent, let readClient else { return nil }
+        let revision = recordingEventRevision
+        let lead: TimeInterval = 5 * 60
+        // Only the first five minutes can suggest an event. The next five
+        // bound how long it remains unambiguous during a system permission sheet.
+        let request = CalendarReadRequest(start: now, end: now.addingTimeInterval(2 * lead),
+                                          visibleCalendarIDs: visibleCalendarIDs, forRecording: true)
+        guard let snapshot = try? await readClient.read(request), !Task.isCancelled,
+              revision == recordingEventRevision, canReadRecordingEvent else { return nil }
+        let sources = Set(snapshot.sources.map(\.id))
+        var candidate: CalendarReadSnapshot.Event?
+        var validUntil = now.addingTimeInterval(lead)
+        for event in snapshot.events {
+            guard !event.allDay, !event.cancelled, !event.declined,
+                  !event.id.isEmpty, !event.calendarID.isEmpty, sources.contains(event.calendarID),
+                  visibleCalendarIDs?.contains(event.calendarID) != false,
+                  event.start.timeIntervalSince1970.isFinite, event.end.timeIntervalSince1970.isFinite,
+                  event.end > event.start, event.end > now, event.start < request.end,
+                  !(event.marker?.scheme?.lowercased() == "posle" && event.marker?.host?.lowercased() == "calendar-task"),
+                  !links.contains(where: { $0.eventID == event.id }) else { continue }
+            let availableFrom = event.start.addingTimeInterval(-lead)
+            if availableFrom > now {
+                validUntil = min(validUntil, availableFrom)
+                continue
+            }
+            guard candidate == nil else { return nil }
+            candidate = event
+        }
+        guard let event = candidate else { return nil }
+        let title = event.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty, !title.contains("\0"), title.utf8.count <= 1024 else { return nil }
+        return RecordingCalendarEvent(title: title, key: Self.recordingSeriesKey(event, folderID: folderID),
+            start: event.start, end: event.end, occurrenceID: event.id, calendarID: event.calendarID,
+            folderID: folderID, revision: revision, checkedAt: now, validUntil: min(validUntil, event.end))
+    }
+
+    func isCurrentRecordingEvent(_ event: RecordingCalendarEvent, at now: Date, folderID: String?) -> Bool {
+        !Task.isCancelled && canReadRecordingEvent && event.revision == recordingEventRevision
+            && folderID == event.folderID && now >= event.checkedAt && now < event.validUntil
+            && visibleCalendarIDs?.contains(event.calendarID) != false
+            && !links.contains(where: { $0.eventID == event.occurrenceID })
     }
 
     /// Reads only calendars the user has already connected and made visible.

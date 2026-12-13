@@ -8,8 +8,10 @@ package struct CalendarReadRequest: Equatable, Sendable {
     package let start: Date
     package let end: Date
     package let visibleCalendarIDs: Set<String>?
-    package init(start: Date, end: Date, visibleCalendarIDs: Set<String>?) {
+    package let forRecording: Bool
+    package init(start: Date, end: Date, visibleCalendarIDs: Set<String>?, forRecording: Bool = false) {
         self.start = start; self.end = end; self.visibleCalendarIDs = visibleCalendarIDs
+        self.forRecording = forRecording
     }
 }
 
@@ -38,10 +40,16 @@ package struct CalendarReadSnapshot: Sendable {
         package let calendarID: String
         package let writable: Bool
         package let marker: URL?
+        /// Only a provider-confirmed recurrence with an identifier shared across occurrences.
+        package let recurringID: String?
+        package let cancelled: Bool
+        package let declined: Bool
         package init(id: String, title: String, start: Date, end: Date, allDay: Bool,
-                     calendarID: String, writable: Bool, marker: URL?) {
+                     calendarID: String, writable: Bool, marker: URL?, recurringID: String? = nil,
+                     cancelled: Bool = false, declined: Bool = false) {
             self.id = id; self.title = title; self.start = start; self.end = end; self.allDay = allDay
             self.calendarID = calendarID; self.writable = writable; self.marker = marker
+            self.recurringID = recurringID; self.cancelled = cancelled; self.declined = declined
         }
     }
     package let sources: [Source]

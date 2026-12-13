@@ -93,7 +93,128 @@ enum CalendarNativeChecks {
         try CalendarStore.verifyPrivatePersistence(at: root)
         print("PASS: stable private calendar links roundtrip, symlinks/corrupt files are preserved, previews never instantiate EventKit")
         try await CalendarConnectionChecks.run(root: root)
-        print("10 native calendar checks passed")
+        try await recordingEvents(root: root, now: now)
+        print("13 native calendar checks passed")
+    }
+
+    private static func recordingEvents(root: URL, now: Date) async throws {
+        typealias Event = CalendarReadSnapshot.Event
+        let fixture = CalendarReadFixture()
+        fixture.status = .fullAccess
+        let sources = ["synthetic", "other"].map {
+            CalendarReadSnapshot.Source(id: $0, title: $0, account: "Fixture", writable: false,
+                                        red: 0, green: 0, blue: 0, alpha: 1)
+        }
+        var rows: [Event] = []
+        var reads: [CalendarReadRequest] = []
+        var hold = false
+        let client = CalendarReadClient(authorizationStatus: { fixture.status }, requestAccess: fixture.client.requestAccess,
+            read: { request in
+                if request.forRecording {
+                    reads.append(request)
+                    if hold { _ = try await fixture.client.read(request) }
+                    return CalendarReadSnapshot(sources: sources, events: rows, defaultCalendarID: nil)
+                }
+                let agenda = CalendarReadFixture.snapshot(for: request, title: "Agenda")
+                return CalendarReadSnapshot(sources: sources, events: agenda.events, defaultCalendarID: nil)
+            })
+        let store = CalendarStore(root: root, preview: true, readClient: client)
+        defer { store.stop(); fixture.finish() }
+
+        func row(_ id: String = "current", title: String = "Lesson", offset: TimeInterval = -300,
+                 duration: TimeInterval = 1800, allDay: Bool = false, calendarID: String = "synthetic",
+                 marker: URL? = nil, recurringID: String? = "lesson", cancelled: Bool = false, declined: Bool = false) -> Event {
+            let start = now.addingTimeInterval(offset)
+            return Event(id: id, title: title, start: start, end: start.addingTimeInterval(duration), allDay: allDay,
+                         calendarID: calendarID, writable: false, marker: marker, recurringID: recurringID,
+                         cancelled: cancelled, declined: declined)
+        }
+        func lookup(_ events: [Event], folderID: String? = "folder", after: TimeInterval = 0) async -> RecordingCalendarEvent? {
+            rows = events
+            return await store.recordingEvent(at: now.addingTimeInterval(after), folderID: folderID)
+        }
+        let disconnected = await lookup([row()])
+        try expect(disconnected == nil && reads.isEmpty && fixture.accessRequests == 0, "Recording initiated a connection")
+        await store.connect()
+        try await CalendarConnectionChecks.settle { store.connected && !store.refreshing }
+        let date = store.selectedDate, refreshed = store.lastRefreshed
+        guard let first = await lookup([row()]) else { throw AppError.message("Current recording event missing") }
+        try expect(first.key == "0bc29d226cb87a41cd14a987d8d50ce668e23b13c5950711a01225d22038c4df",
+                   "The scoped recording key changed format")
+        let same = await lookup([row()], after: 1)
+        let moved = await lookup([row("next", title: "Renamed", offset: 604800)], after: 604800)
+        let rootFolder = await lookup([row()], folderID: nil)
+        let otherSource = await lookup([row(calendarID: "other")])
+        let otherSeries = await lookup([row(recurringID: "different")])
+        let single = await lookup([row(recurringID: nil)])
+        let blank = await lookup([row(recurringID: "  ")])
+        try expect(same == first && moved != first && moved?.key == first.key,
+                   "The occurrence must be recheckable while the series key survives title/time changes")
+        try expect([rootFolder, otherSource, otherSeries].allSatisfy { $0?.key != nil && $0?.key != first.key },
+                   "Recording key leaked between folders, calendars or unrelated series")
+        try expect(single?.title == "Lesson" && single?.key == nil && blank?.title == "Lesson" && blank?.key == nil,
+                   "An occurrence ID or title became a persistent recurrence")
+        try expect(date == store.selectedDate && refreshed == store.lastRefreshed && store.events.map(\.title) == ["Agenda"]
+                   && reads.allSatisfy { $0.end.timeIntervalSince($0.start) == 600 } && fixture.accessRequests == 0,
+                   "Recording changed the displayed agenda, asked for access or made an unbounded read")
+        print("PASS: recording lookup uses a stable, scoped recurrence key and leaves the visible calendar untouched")
+
+        let ignored = [row(allDay: true), row(cancelled: true), row(declined: true), row(calendarID: "missing"),
+                       row(marker: URL(string: "posle://calendar-task/copied")), row(offset: -60, duration: 60),
+                       row(offset: 301), row(duration: 0)]
+        let none = await lookup(ignored)
+        let boundary = await lookup(ignored + [row(offset: 300)])
+        let two = await lookup([row(), row("second", offset: 300)])
+        try expect(none == nil && boundary?.start == now.addingTimeInterval(300) && two == nil,
+                   "An excluded event was selected, the five-minute boundary was lost, or an overlap was guessed")
+        guard let short = await lookup([row(offset: -1, duration: 3)]),
+              let conflict = await lookup([row(), row("later", offset: 303)]) else {
+            throw AppError.message("A unique recording event should be available before the next conflict")
+        }
+        try expect(store.isCurrentRecordingEvent(short, at: now, folderID: "folder")
+            && !store.isCurrentRecordingEvent(short, at: now.addingTimeInterval(2), folderID: "folder")
+            && !store.isCurrentRecordingEvent(conflict, at: now.addingTimeInterval(3), folderID: "folder")
+            && !store.isCurrentRecordingEvent(first, at: now, folderID: "other")
+            && !store.isCurrentRecordingEvent(first, at: now.addingTimeInterval(301), folderID: "folder"),
+            "The synchronous recording check accepted a stale, conflicting or out-of-scope event")
+        print("PASS: recording excludes After tasks, declined, cancelled, all-day and ambiguous events, including later overlaps")
+
+        hold = true
+        rows = [row()]
+        for index in 0..<4 {
+            let pending = Task { await store.recordingEvent(at: now, folderID: "folder") }
+            try await CalendarConnectionChecks.settle { fixture.reads.count == index + 1 }
+            switch index {
+            case 0: pending.cancel()
+            case 1: fixture.status = .denied
+            case 2: store.toggleVisible("synthetic")
+            default: store.disconnect()
+            }
+            fixture.complete(index)
+            let result = await pending.value
+            try expect(result == nil, "A late recording read survived cancellation, revocation, hiding or disconnect")
+            if index == 1 {
+                hold = false
+                let count = reads.count
+                let denied = await lookup([row()])
+                try expect(denied == nil && reads.count == count && !store.isCurrentRecordingEvent(first, at: now, folderID: "folder"),
+                           "Revoked access allowed a recording lookup or a cached selection")
+                fixture.status = .fullAccess
+                hold = true
+            } else if index == 2 {
+                hold = false
+                let filtered = await lookup([row(), row("visible", title: "Visible", calendarID: "other")])
+                try expect(filtered?.title == "Visible" && reads.last?.visibleCalendarIDs == ["other"],
+                           "The client returned a hidden calendar and the recording lookup used it")
+                store.toggleVisible("synthetic")
+                try expect(!store.isCurrentRecordingEvent(first, at: now, folderID: "folder"),
+                           "A visibility change revived an old selection")
+                hold = true
+            }
+        }
+        try expect(fixture.accessRequests == 0 && !store.connected && store.links.isEmpty,
+                   "Recording lookup requested permission or created a task link")
+        print("PASS: late reads fail closed on cancellation, lost permission, hidden calendars and disconnect")
     }
     private static func expect(_ condition: @autoclosure () throws -> Bool, _ message: String) throws {
         guard try condition() else { throw AppError.message(message) }

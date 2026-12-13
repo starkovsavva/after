@@ -12,6 +12,8 @@ struct RecordingDestination: Equatable {
     var generateCards: Bool? = nil
     var series: MeetingSeries? = nil
     var speakerCount: Int? = nil
+    var suggestion: SeriesSuggestion? = nil
+    var rememberedEvent: RecordingCalendarEvent? = nil
 }
 
 extension AppStore {
@@ -25,10 +27,20 @@ extension AppStore {
 
     // At this point the import or hardware start is committed. A rejected
     // series revision must not enter the capture cancellation/cleanup path.
-    func applyInitialSeries(_ destination: RecordingDestination, to id: String) -> Bool {
-        guard let series = destination.series else { return true }
+    func applyInitialSeries(_ destination: RecordingDestination, to id: String, title: String) -> Bool {
+        guard var series = destination.series else { return true }
+        guard validIntake(destination, title: title, excluding: id) else {
+            error = L("Подсказка изменилась. Выберите серию перед распознаванием.")
+            return false
+        }
         do {
-            try assignSeries(series, to: id, speakerCount: destination.speakerCount)
+            if let key = destination.rememberedEvent?.key {
+                series.calendarKey = key
+                try saveSpeakerPlan(context: notes.context(for: id), series: series,
+                                    speakerCount: destination.speakerCount, writeSeries: true)
+            } else {
+                try assignSeries(series, to: id, speakerCount: destination.speakerCount)
+            }
             return true
         } catch {
             self.error = LF("Не удалось назначить серию. Проверьте её перед распознаванием. {0}",
@@ -59,6 +71,13 @@ extension AppStore {
         defer {
             startingRecording = false; startingRecordingID = nil; recordingStartTask = nil; pendingRecordingFailure = nil
             if !isRecording { setSemanticRecordingActivity(false) }
+        }
+        if destination.calendarEvent != nil || destination.suggestion != nil {
+            guard await confirmIntake(destination, title: title) else {
+                if !Task.isCancelled { error = L("Подсказка изменилась. Проверьте серию и повторите запуск.") }
+                return
+            }
+            guard !isTerminating, !Task.isCancelled, validateSeriesChoice(destination) else { return }
         }
         // Snapshot before any permission prompt. Finalization must use this meeting's
         // quality even if the default settings change before an interrupted job resumes.
@@ -114,7 +133,7 @@ extension AppStore {
             if !folderAssigned {
                 recordingDestinationFailures.insert(meeting.id)
                 error = L("Запись началась без папки. Выберите папку после сохранения встречи.")
-            } else if !applyInitialSeries(destination, to: meeting.id) {
+            } else if !applyInitialSeries(destination, to: meeting.id, title: title) {
                 recordingDestinationFailures.insert(meeting.id)
             } else {
                 applyDefaultNoteTemplate(to: meeting.id)
