@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check v1 -> v3 note storage with the 0.20.0 build 42 and build 43 C libraries.
+"""Check v1 -> v3 note storage with the 0.19.0 and 0.20.0 C libraries.
 
 Run with --old-library OLD --new-library NEW. The new posle-engine is
 expected alongside NEW unless --engine is given. Add --benchmark to measure
@@ -142,6 +142,13 @@ def related_rows(root: Path) -> dict:
                              "operation_receipts")}
 
 
+def check_notes_list(legacy: dict, current: dict, series: list[dict]) -> None:
+    # 0.20.0 exposes meetingSeries in its response. The persisted state
+    # must still match exactly, including fields the old reader cannot show.
+    require("meetingSeries" not in legacy, "Unexpected series field in v1 response")
+    require(current == dict(legacy, meetingSeries=series), "Unexpected notes-list change across versions")
+
+
 def check_migration(old: Path, new: Path, root: Path) -> dict:
     original = fixture(root, 9)
     target = ok(old, root, "notes-list")["notes"][4]
@@ -152,7 +159,7 @@ def check_migration(old: Path, new: Path, root: Path) -> dict:
     (root / "notes/workspace.json").write_bytes(original)
     legacy = ok(old, root, "notes-list")
     current = ok(new, root, "notes-list")
-    require(current == legacy, "Migration changed the notes-list contract")
+    check_notes_list(legacy, current, [])
     require(snapshot(root) == before and related_rows(root) == related, "Migration changed logical state")
     require((root / "notes/workspace.pre-sqlite.json").read_bytes() == original, "Legacy bytes changed")
     with database(root) as db:
@@ -288,7 +295,7 @@ def check_first_upgrade(old: Path, new: Path, root: Path) -> None:
     fixture(race, 5)
     note = ok(old, race, "notes-list")["notes"][0]
     with ThreadPoolExecutor(max_workers=2) as pool:
-        edit = pool.submit(invoke, old, race, "note-save", note=dict(note, text="Last edit by build 42"))
+        edit = pool.submit(invoke, old, race, "note-save", note=dict(note, text="Last edit by v1 writer"))
         migration = pool.submit(ok, new, race, "notes-list")
         result = edit.result()[0]
         migrated = migration.result()["notes"][0]
@@ -367,6 +374,9 @@ def check_return(old: Path, new: Path, engine: Path, root: Path, destination: Pa
     # Make the v3 library newer than the v1 backup. Include an operation receipt.
     request = dict(title="Synthetic task for return", operationID=str(uuid.uuid4()))
     task = ok(new, root, "task-create", **request)
+    series = ok(new, root, "series-save", series=dict(
+        id=str(uuid.uuid4()), name="Weekly lesson", project="English", person="Tutor", speakerCount=2, revision=0,
+    ))
     original = ok(new, root, "notes-list")
     before = snapshot(root)
     related = related_rows(root)
@@ -377,17 +387,19 @@ def check_return(old: Path, new: Path, engine: Path, root: Path, destination: Pa
             event["workspaceRevision"] == before[0] and event["notes"] == len(original["notes"]),
             "Export returned an incorrect version or count")
     require(snapshot(destination, 1) == before and related_rows(destination) == related, "Incomplete v1 export")
-    require(ok(old, destination, "notes-list") == original, "Build 42 could not reopen the exported database")
+    check_notes_list(ok(old, destination, "notes-list"), original, [series])
     require(ok(old, destination, "task-create", **request) == task, "Receipt did not survive return to v1")
     note = original["notes"][0]
-    saved = ok(old, destination, "note-save", note=dict(note, text="Edited in build 42"))
+    saved = ok(old, destination, "note-save", note=dict(note, text="Edited by v1 writer"))
     changed = snapshot(destination, 1)
     require(changed[0] == before[0] + 1, "Unexpected extra v1 operation")
     refused = export()
     require(refused.returncode != 0 and json.loads(refused.stdout)["event"] == "error", "Overwrote existing path")
     require(snapshot(destination, 1) == changed, "Second export damaged the old editor's changes")
-    require(ok(new, destination, "notes-list")["notes"][0] == saved and snapshot(destination) == changed,
-            "Upgrading the returned copy lost the build 42 edit")
+    reopened = ok(new, destination, "notes-list")
+    require(reopened["notes"][0] == saved and snapshot(destination) == changed,
+            "Upgrading the returned copy lost the v1 edit")
+    require(reopened["meetingSeries"] == [series], "A v1 note edit lost meeting series data")
     require(snapshot(root) == before and related_rows(root) == related, "Export changed the original v3 DB")
 
 
@@ -446,12 +458,12 @@ def main() -> None:
         target = check_migration(old, new, root / "migration")
         print("PASS  v1 to v3 preserves the full snapshot, order, original JSON and journal. v1 refuses v3.")
         check_first_upgrade(old, new, root / "absent")
-        print("PASS  Absent notes stay absent. An overlapping build 42 edit commits before migration or is refused.")
+        print("PASS  Absent notes stay absent. An overlapping v1 edit commits before migration or is refused.")
         check_edit(new, root / "migration", target)
         print("PASS  Two competing saves produce one changed row and one event. Search, deletion and reuse agree.")
         engine = (options.engine or new.with_name("posle-engine")).resolve(strict=True)
         check_return(old, new, engine, root / "migration", root / "returned")
-        print("PASS  CLI exports current data to a new v1 DB. A build 42 edit survives another v3 upgrade.")
+        print("PASS  CLI exports a new v1 DB. The v1 note edit and meeting series survive the v3 upgrade.")
         check_migration_rollback(old, new, root / "retry")
         print("PASS  Migration rolls back and retries from the latest v1 state.")
         check_commit_rollback(new, root / "transaction")

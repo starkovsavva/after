@@ -543,8 +543,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 .frame(width: width, height: height)
                 .background(Ink.paper).clipped())
             view.sizingOptions = []
+            // Keep the entire toolbar in README snapshots, including the top
+            // edges of buttons that would otherwise fall under the title bar.
+            let style: NSWindow.StyleMask = screen.hasPrefix("readme-")
+                ? [.titled, .closable] : [.titled, .closable, .fullSizeContentView]
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
-                                  styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
+                                  styleMask: style, backing: .buffered, defer: false)
             window.titleVisibility = .hidden; window.titlebarAppearsTransparent = true
             window.contentView = view; window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             window.center(); window.makeKeyAndOrderFront(nil)
@@ -557,8 +561,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + snapshotDelay) {
                 window.makeFirstResponder(nil)
                 view.layoutSubtreeIfNeeded(); window.displayIfNeeded()
-                // The snapshot window uses a transparent title bar. Exclude its
-                // safe-area strip from the cached image, in either coordinate system.
+                // Exclude the title bar's safe area when using full-size content.
                 let bounds = view.bounds
                 let top = max(0, view.safeAreaInsets.top)
                 let snapshotRect = NSRect(x: bounds.minX,

@@ -96,6 +96,15 @@ enum ReleasePreviewFixtures {
         }
         switch screen {
         case "readme-summary": store.openMeeting("demo-product", tab: "summary")
+        case "readme-transcript": store.openMeeting("demo-product", tab: "transcript")
+        case "readme-project": store.librarySection = "contexts"
+        case "readme-series":
+            guard let series = store.notes.context(for: "demo-lesson").seriesID else {
+                fputs("README lesson series is missing\n", stderr); exit(1)
+            }
+            store.notes.contextMode = "series"
+            store.notes.contextSelection = series
+            store.librarySection = "contexts"
         case "readme-notes": store.librarySection = "inbox"; store.notes.selectedNoteID = scene.noteID
         case "readme-knowledge": store.librarySection = "knowledge"
         case "readme-task-history": store.openTask(id: scene.taskID)
@@ -111,6 +120,8 @@ enum ReleasePreviewFixtures {
         let identifier: String
         switch screen {
         case "readme-task-history": identifier = "tasks.tab.history"
+        case "readme-cards": identifier = "cards.mode.all"
+        case "readme-series": identifier = "contexts.details.demo-lesson"
         case "readme-knowledge": identifier = "knowledge.section.collections"
         default: return
         }
