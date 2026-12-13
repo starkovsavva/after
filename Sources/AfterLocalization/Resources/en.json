@@ -31,7 +31,7 @@
   "Проверка миграции заметок не прошла. Старая база сохранена.": "Notes migration verification failed. The original database has been preserved.",
   "Профиль модели изменился во время ответа. Повторите вопрос.": "The model profile changed while answering. Ask the question again.",
   "Слишком большая ревизия заметки": "The note revision is too large.",
-  "Заметки сохраняются по отдельности. Перед переходом After создаёт резервную копию базы. Для новой базы нужна версия 0.21 или новее.": "Notes are saved individually. After backs up your database before upgrading it. The new database requires version 0.21 or later.",
+  "After сохраняет каждую заметку отдельно. Перед переходом на новый формат приложение создаёт резервную копию базы. Сборка 42 не откроет обновлённую базу.": "After saves each note separately. It backs up your database before migrating it to the new format. Build 42 cannot open the upgraded database.",
   "При повторном поиске After обновляет индекс изменённых встреч. После перезапуска приложение сверяет индекс с файлами.": "When you search again, After updates the index for changed meetings. After a restart, the app checks the index against the files.",
   "Когда ответы и смысловой поиск работают локально, Джарвис ищет в материалах и по словам, и по смыслу. Без готового индекса остаётся поиск по словам.": "When answers and semantic search run locally, Jarvis finds material by keyword and meaning. Keyword search still works when the semantic index is unavailable.",
   "Очередь смыслового индекса устарела. Перестройте индекс.": "The semantic index queue is out of date. Rebuild the index.",

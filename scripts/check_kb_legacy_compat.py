@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the 0.20 and current FFI against disposable shared data.
+"""Exercise the 0.20.0 build 42 and build 43 FFI against disposable shared data.
 
 The two dylibs run in separate processes to preserve their real symbols and
 SQLite connections. This does not test the installed app or a real worker.

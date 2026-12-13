@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check v1 -> v3 note storage with the actual 0.20 and current C libraries.
+"""Check v1 -> v3 note storage with the 0.20.0 build 42 and build 43 C libraries.
 
 Run with --old-library OLD --new-library NEW. The new posle-engine is
 expected alongside NEW unless --engine is given. Add --benchmark to measure
@@ -288,7 +288,7 @@ def check_first_upgrade(old: Path, new: Path, root: Path) -> None:
     fixture(race, 5)
     note = ok(old, race, "notes-list")["notes"][0]
     with ThreadPoolExecutor(max_workers=2) as pool:
-        edit = pool.submit(invoke, old, race, "note-save", note=dict(note, text="Last edit by 0.20"))
+        edit = pool.submit(invoke, old, race, "note-save", note=dict(note, text="Last edit by build 42"))
         migration = pool.submit(ok, new, race, "notes-list")
         result = edit.result()[0]
         migrated = migration.result()["notes"][0]
@@ -377,17 +377,17 @@ def check_return(old: Path, new: Path, engine: Path, root: Path, destination: Pa
             event["workspaceRevision"] == before[0] and event["notes"] == len(original["notes"]),
             "Export returned an incorrect version or count")
     require(snapshot(destination, 1) == before and related_rows(destination) == related, "Incomplete v1 export")
-    require(ok(old, destination, "notes-list") == original, "0.20 could not reopen the exported database")
+    require(ok(old, destination, "notes-list") == original, "Build 42 could not reopen the exported database")
     require(ok(old, destination, "task-create", **request) == task, "Receipt did not survive return to v1")
     note = original["notes"][0]
-    saved = ok(old, destination, "note-save", note=dict(note, text="Edited in 0.20"))
+    saved = ok(old, destination, "note-save", note=dict(note, text="Edited in build 42"))
     changed = snapshot(destination, 1)
     require(changed[0] == before[0] + 1, "Unexpected extra v1 operation")
     refused = export()
     require(refused.returncode != 0 and json.loads(refused.stdout)["event"] == "error", "Overwrote existing path")
     require(snapshot(destination, 1) == changed, "Second export damaged the old editor's changes")
     require(ok(new, destination, "notes-list")["notes"][0] == saved and snapshot(destination) == changed,
-            "Upgrading the returned copy lost the 0.20 edit")
+            "Upgrading the returned copy lost the build 42 edit")
     require(snapshot(root) == before and related_rows(root) == related, "Export changed the original v3 DB")
 
 
@@ -446,12 +446,12 @@ def main() -> None:
         target = check_migration(old, new, root / "migration")
         print("PASS  v1 to v3 preserves the full snapshot, order, original JSON and journal. v1 refuses v3.")
         check_first_upgrade(old, new, root / "absent")
-        print("PASS  Absent notes stay absent. An overlapping 0.20 edit commits before migration or is refused.")
+        print("PASS  Absent notes stay absent. An overlapping build 42 edit commits before migration or is refused.")
         check_edit(new, root / "migration", target)
         print("PASS  Two competing saves produce one changed row and one event. Search, deletion and reuse agree.")
         engine = (options.engine or new.with_name("posle-engine")).resolve(strict=True)
         check_return(old, new, engine, root / "migration", root / "returned")
-        print("PASS  CLI exports current data to a new v1 DB. A 0.20 edit survives another v3 upgrade.")
+        print("PASS  CLI exports current data to a new v1 DB. A build 42 edit survives another v3 upgrade.")
         check_migration_rollback(old, new, root / "retry")
         print("PASS  Migration rolls back and retries from the latest v1 state.")
         check_commit_rollback(new, root / "transaction")

@@ -8,8 +8,8 @@
   <key>CFBundleExecutable</key><string>After</string>
   <key>CFBundleIdentifier</key><string>app.posle.meetings</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.21.0</string>
-  <key>PosleProductVersion</key><string>0.21.0</string>
+  <key>CFBundleShortVersionString</key><string>0.20.0</string>
+  <key>PosleProductVersion</key><string>0.20.0</string>
   <key>CFBundleVersion</key><string>43</string>
   <key>SUFeedURL</key><string>https://raw.githubusercontent.com/starkovsavva/after/updates/appcast.xml</string>
   <key>SUPublicEDKey</key><string>M0KZyIhcEoO1zC6FcDJZTmBhxEdeCv6CXhdqavL9Pk0=</string>
