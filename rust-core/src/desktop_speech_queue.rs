@@ -135,12 +135,24 @@ impl Executor {
         }
         Ok(json!({"examined":examined,"unresolved":unresolved}))
     }
+    // execute() commits the outcome after the native worker has stopped, just
+    // before its thread exits. A poll can see that commit before is_finished().
+    fn resume_can_join(&self, active: &Active, id: &str, attempt: u64) -> Result<bool> {
+        if active.id != id || active.attempt != attempt {
+            return Ok(false);
+        }
+        let reply = self.store().queue().execute(JobCommand::Get { id: id.into() })?;
+        Ok(matches!(reply, JobReply::Job(job) if job.attempt == attempt
+            && matches!(job.state.as_str(), "succeeded" | "cancelled" | "failed" | "interrupted")))
+    }
     pub fn command(&mut self, request: Request) -> Result<Value> {
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|active| active.thread.as_ref().unwrap().is_finished())
-        {
+        let join = match (&self.active, &request) {
+            (Some(active), _) if active.thread.as_ref().unwrap().is_finished() => true,
+            (Some(active), Request::Resume { job_id, expected_attempt }) =>
+                self.resume_can_join(active, job_id, *expected_attempt)?,
+            _ => false,
+        };
+        if join {
             if let Err(error) = self.active.take().unwrap().join() {
                 self.halted = true;
                 return Err(error);
@@ -377,6 +389,30 @@ mod tests {
             input_revision: Publication { root }.inspect(&id).unwrap(),
             settings: json!({"speechMode":"local","diarization":false}),
         }
+    }
+    #[test]
+    fn only_a_terminal_receipt_for_the_exact_attempt_allows_an_early_join() {
+        let root = tempfile::tempdir().unwrap();
+        let (worker, ready, resume) = worker(false);
+        let mut owner = owner(root.path(), worker.clone());
+        let id = enqueue(&mut owner, input(root.path()));
+        owner.command(Request::Run { job_id: id.clone() }).unwrap();
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let active = owner.active.as_ref().unwrap();
+        assert!(!owner.resume_can_join(active, &id, 1).unwrap());
+        resume.send(()).unwrap();
+        // Keep the handle even after publication, exactly as if is_finished
+        // had returned false at command entry. No timing assumption on exit.
+        let until = Instant::now() + Duration::from_secs(5);
+        while !owner.resume_can_join(active, &id, 1).unwrap() {
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!owner.resume_can_join(active, &id, 0).unwrap());
+        assert!(!owner.resume_can_join(active, "different", 1).unwrap());
+        let reply = owner.command(Request::Resume { job_id: id, expected_attempt: 1 }).unwrap();
+        assert_eq!(reply["job"]["state"], "succeeded");
+        assert_eq!(worker.calls.load(Ordering::Relaxed), 1);
     }
     #[test]
     fn meeting_start_reuses_pending_work_and_resume_fences_the_observed_attempt() {
