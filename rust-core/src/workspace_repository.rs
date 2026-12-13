@@ -11,7 +11,7 @@ use std::path::Path;
 
 pub use crate::domain::workspace::{WorkspaceEvent, WorkspaceSnapshot};
 pub(crate) use crate::infrastructure::workspace_repository::{
-    committed_stamp, operation_receipt_locked, read_committed,
+    committed_stamp, operation_receipt_locked, read_committed, edit_note_locked,
 };
 
 fn coordinator(
@@ -48,7 +48,7 @@ pub fn operation_receipt(root: &Path, namespace: &str, operation: &str) -> Resul
 pub(crate) use crate::infrastructure::workspace_repository::MAX_WORKSPACE;
 
 // Knowledge compatibility entry points share the canonical storage adapter.
-pub use crate::infrastructure::workspace_repository::{knowledge_dispatch, knowledge_rebuild_dispatch};
+pub use crate::infrastructure::workspace_repository::{knowledge_dispatch, knowledge_rebuild_dispatch, export_workspace_v1};
 pub(crate) use crate::infrastructure::workspace_repository::knowledge_rebuild_context;
 
 pub(crate) fn load_locked(directory: &Path) -> Result<WorkspaceSnapshot> {

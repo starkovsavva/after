@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the published and current FFI against disposable shared data.
+"""Exercise the 0.20 and current FFI against disposable shared data.
 
 The two dylibs run in separate processes to preserve their real symbols and
 SQLite connections. This does not test the installed app or a real worker.
@@ -54,21 +54,34 @@ def link_request(snapshot, a, b):
             "expectedFromRevision": a["revision"], "expectedToRevision": b["revision"]}
 
 
+def rejected_writer(old, root, command, **kw):
+    result = call(old, root, command, **kw)
+    assert result["ok"] is False and "новой версией" in result["error"], (command, result)
+
+
 def main(old, new):
     with tempfile.TemporaryDirectory(prefix="after-legacy-compat-") as tmp:
         root = Path(tmp)
         (root / "settings.json").write_text(json.dumps({"features": {"knowledgeBase": True, "tasks": True}}))
         a = note(old, root, "a", "Проверить бюджет договора")
         b = note(old, root, "b", "Вторая заметка")
-        snapshot = ok(new, root, "kb-snapshot", noteID="a")
+        m = note(old, root, "meeting-note", "Проверить договор и бюджет")
+        snapshot = ok(old, root, "kb-snapshot", noteID="a")
         with sqlite3.connect(root / "core.sqlite") as db:
             assert db.execute("PRAGMA user_version").fetchone()[0] == 1
         first_link = link_request(snapshot, a, b)
-        ok(new, root, "kb-link-change", **first_link)
+        ok(old, root, "kb-link-change", **first_link)
         a["text"] = "Сохранено старой версией"
         a = ok(old, root, "note-save", note=a)
+        assert ok(old, root, "task-create", title="Старая задача", operationID=str(uuid.uuid4()))["title"] == "Старая задача"
         current = ok(new, root, "kb-snapshot", noteID="a")
-        assert len(current["links"]) == 1
+        assert current["libraryID"] == snapshot["libraryID"] and len(current["links"]) == 1
+        with sqlite3.connect(root / "core.sqlite") as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+        rejected_writer(old, root, "note-save", note=dict(a, text="Заблокированная правка"))
+        rejected_writer(old, root, "task-create", title="Заблокированная задача", operationID=str(uuid.uuid4()))
+        assert ok(new, root, "kb-snapshot", noteID="a")["workspaceRevision"] == current["workspaceRevision"]
+        assert [n["title"] for n in ok(new, root, "notes-list")["notes"] if n["kind"] == "task"] == ["Старая задача"]
         assert next(n for n in ok(new, root, "notes-list")["notes"] if n["id"] == "a")["text"] == a["text"]
         # An older UI can save settings without the newer feature flag. The
         # links remain durable and the feature becomes unavailable until the
@@ -77,7 +90,6 @@ def main(old, new):
         assert call(new, root, "kb-snapshot", noteID="a")["ok"] is False
         ok(new, root, "write", path="settings.json", value={"features": {"knowledgeBase": True, "tasks": True}})
         assert len(ok(new, root, "kb-snapshot", noteID="a")["links"]) == 1
-        assert ok(old, root, "task-create", title="Старая задача", operationID=str(uuid.uuid4()))["title"] == "Старая задача"
         queued = ok(old, root, "job-enqueue", kind="transcribe", objectID="legacy")
         job = queued.get("job", queued)
         assert ok(old, root, "job-claim", jobID=job["id"])["job"]["id"] == job["id"]
@@ -85,7 +97,6 @@ def main(old, new):
         assert any(j["id"] == job["id"] for j in ok(new, root, "job-list")["jobs"])
         # Old worker-style file publication must invalidate an already shown
         # meeting source before a new client opens it.
-        m = note(old, root, "meeting-note", "Проверить договор и бюджет")
         (root / "meetings" / "meeting").mkdir(parents=True)
         ok(old, root, "write", path="meetings/meeting/meta.json",
            value={"id": "meeting", "title": "Встреча", "source": "audio.mp3", "createdAt": 1, "status": "ready"})
@@ -121,16 +132,18 @@ def main(old, new):
            expectedKBRevision=state["kbRevision"])
         (root / "meetings/meeting/transcript.json").write_bytes(original_transcript)
         assert ok(new, root, "kb-meeting-links", **args)["items"] == [], "Explicitly removed link resurrected"
-        # Race a v1 save against adding a KB link. A stale link may fail, but
-        # it must never discard the old save or an earlier canonical link.
+        # Race a supported save against adding a KB link while a v1 client
+        # still holds the same revision. Only the supported writer can win.
         for i in range(4):
-            other = note(old, root, f"c{i}", f"Заметка {i}")
+            other = note(new, root, f"c{i}", f"Заметка {i}")
             current = ok(new, root, "kb-snapshot", noteID="a")
             saved = dict(a, text=f"Одновременное изменение {i}")
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                f_save = pool.submit(call, old, root, "note-save", note=saved)
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                f_old = pool.submit(rejected_writer, old, root, "note-save", note=dict(a, text="Устаревший редактор"))
+                f_save = pool.submit(call, new, root, "note-save", note=saved)
                 f_link = pool.submit(call, new, root, "kb-link-change", **link_request(current, a, other))
                 saved_result, linked = f_save.result(), f_link.result()
+                f_old.result()
             assert saved_result["ok"] is True
             a = saved_result["value"]
             assert next(n for n in ok(new, root, "notes-list")["notes"] if n["id"] == "a")["text"] == saved["text"]
@@ -145,43 +158,59 @@ def main(old, new):
                               (first_link["operationID"],)).fetchone()[0] == 1
             assert db.execute("SELECT COUNT(*) FROM kb_operations WHERE operation_id=?",
                               (first_link["operationID"],)).fetchone()[0] == 1
-        print("PASS: released v1 and new extension preserve notes, links, tasks and queue; concurrent stale writes fail safely")
+        print("PASS: v1 to v3 preserves notes, links, tasks and queue. Older workspace writes are refused.")
         print("PASS: meeting links reject changed content, accept exact restores and preserve explicit deletion")
 
     with tempfile.TemporaryDirectory(prefix="after-legacy-delete-") as tmp:
-        root = Path(tmp)
-        (root / "settings.json").write_text(json.dumps({"features": {"knowledgeBase": True}}))
-        a = note(old, root, "reused-id", "Старая заметка")
-        b = note(old, root, "b", "Другая заметка")
-        snapshot = ok(new, root, "kb-snapshot", noteID=a["id"])
-        linked = ok(new, root, "kb-link-change", **link_request(snapshot, a, b))
-        ok(new, root, "kb-collection-change", action="create", operationID=str(uuid.uuid4()),
-           name="Сохранённая подборка", sources=[{"noteID":a["id"],"revision":a["revision"]}, {"noteID":b["id"],"revision":b["revision"]}],
-           expectedWorkspaceRevision=linked["workspaceRevision"], expectedKBRevision=linked["kbRevision"])
-        ok(old, root, "note-delete", id=a["id"], revision=a["revision"])
-        note(old, root, "reused-id", "Новая заметка с тем же ID")
-        current = ok(new, root, "kb-snapshot", noteID="reused-id")
-        assert not current["links"], "Deleted link was resurrected after reuse of the ID"
-        topics = ok(new, root, "kb-topics", expectedWorkspaceRevision=current["workspaceRevision"], expectedKBRevision=current["kbRevision"])
-        assert len(topics["collections"]) == 1 and [x["noteID"] for x in topics["collections"][0]["sources"]] == ["b"]
-        print("PASS: released client delete+recreate does not resurrect links or saved collection membership")
+        for writer, label in ((old, "v1"), (new, "v3")):
+            check_delete_recreate(old, new, writer, Path(tmp) / label)
+        print("PASS: ID reuse on either side of migration cannot resurrect links or collection membership")
 
+    check_recovery_and_version(old, new)
+    check_uncoordinated_files(old)
+
+
+def check_delete_recreate(old, new, writer, root):
+    root.mkdir(mode=0o700)
+    (root / "settings.json").write_text(json.dumps({"features": {"knowledgeBase": True}}))
+    a = note(old, root, "reused-id", "Старая заметка")
+    b = note(old, root, "b", "Другая заметка")
+    snapshot = ok(old, root, "kb-snapshot", noteID=a["id"])
+    linked = ok(old, root, "kb-link-change", **link_request(snapshot, a, b))
+    ok(old, root, "kb-collection-change", action="create", operationID=str(uuid.uuid4()),
+       name="Сохранённая подборка", sources=[{"noteID":a["id"],"revision":a["revision"]}, {"noteID":b["id"],"revision":b["revision"]}],
+       expectedWorkspaceRevision=linked["workspaceRevision"], expectedKBRevision=linked["kbRevision"])
+    if writer == new:
+        assert len(ok(new, root, "kb-snapshot", noteID=a["id"])["links"]) == 1
+        rejected_writer(old, root, "note-delete", id=a["id"], revision=a["revision"])
+    ok(writer, root, "note-delete", id=a["id"], revision=a["revision"])
+    note(writer, root, "reused-id", "Новая заметка с тем же ID")
+    current = ok(new, root, "kb-snapshot", noteID="reused-id")
+    assert not current["links"], "Deleted link was resurrected after reuse of the ID"
+    topics = ok(new, root, "kb-topics", expectedWorkspaceRevision=current["workspaceRevision"], expectedKBRevision=current["kbRevision"])
+    assert len(topics["collections"]) == 1 and [x["noteID"] for x in topics["collections"][0]["sources"]] == ["b"]
+
+
+def check_recovery_and_version(old, new):
     with tempfile.TemporaryDirectory(prefix="after-legacy-crash-") as tmp:
         root = Path(tmp)
         (root / "settings.json").write_text(json.dumps({"features": {"knowledgeBase": True}}))
         a = note(old, root, "a", "До прерывания")
-        ok(new, root, "kb-snapshot", noteID="a")
+        ok(old, root, "kb-snapshot", noteID="a")
         journal_path = root / ".knowledge-migration" / "current.json"
         journal = json.loads(journal_path.read_text())
+        # A writer may have advanced the v1 workspace after the backup.
+        a = ok(old, root, "note-save", note=dict(a, text="Более свежая правка v1"))
         journal["state"] = "prepared"
         journal_path.write_text(json.dumps(journal))
         with sqlite3.connect(root / "core.sqlite") as db:
             db.execute("DELETE FROM workspace_metadata WHERE key='knowledge_migration_finalized'")
-        a["text"] = "Изменено после сбоя"
-        ok(old, root, "note-save", note=a)
+        # Simulate the cut between the SQLite commit and the durable journal
+        # marker. The first client to reopen the interrupted upgrade is v3.
         assert next(n for n in ok(new, root, "notes-list")["notes"] if n["id"] == "a")["text"] == a["text"]
         assert json.loads(journal_path.read_text())["state"] == "committed"
-        print("PASS: interrupted extension recovers a subsequent legitimate save by the released client")
+        rejected_writer(old, root, "note-save", note=dict(a, text="Изменено после сбоя"))
+        print("PASS: v3 recovers interrupted v1 knowledge migration and retains the newer v1 edit")
 
     with tempfile.TemporaryDirectory(prefix="after-legacy-v2-") as tmp:
         root = Path(tmp)
@@ -195,6 +224,8 @@ def main(old, new):
             assert db.execute("PRAGMA user_version").fetchone()[0] == 2
         print("PASS: trial schema v2 is rejected without being rewritten")
 
+
+def check_uncoordinated_files(old):
     # An identity marker is not a barrier to an old binary whose root is
     # explicitly supplied. Never use this observation as proof that a new
     # root is isolated: the compatibility boundary must account for old

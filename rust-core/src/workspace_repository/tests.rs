@@ -710,3 +710,63 @@ fn committed_stamp_never_imports_legacy_and_tracks_the_committed_version() {
     db.execute("UPDATE workspace_state SET fingerprint='bad'", []).unwrap();
     assert!(committed_stamp(root.path()).is_err());
 }
+
+#[test]
+fn row_edit_and_entity_revision_roll_back_if_outbox_fails() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let mut edited = crate::notes::save_note(path, note("one", "original")).unwrap();
+    let before = snapshot(path).unwrap();
+    let db = connection(path);
+    let state = || {
+        db.query_row(
+            "SELECT entity_revision,workspace_revision,fingerprint,(SELECT count(*) FROM workspace_outbox)
+             FROM workspace_entities WHERE kind='note' AND entity_id='one'",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)),
+        ).unwrap()
+    };
+    let previous = state();
+    let export = directory(path).join("workspace.json");
+    let original = fs::read(&export).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_event AFTER INSERT ON workspace_outbox BEGIN SELECT RAISE(ABORT,'injected failure'); END;").unwrap();
+    edited.text = "updated".into();
+    assert!(crate::notes::save_note(path, edited.clone()).is_err());
+    let after = snapshot(path).unwrap();
+    assert_eq!(after.value, before.value);
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(state(), previous);
+    assert_eq!(fs::read(&export).unwrap(), original);
+    db.execute_batch("DROP TRIGGER fail_event").unwrap();
+    let saved = crate::notes::save_note(path, edited).unwrap();
+    assert_eq!(saved.revision as i64, previous.0 + 1);
+    assert_eq!(state().3, previous.3 + 1);
+    assert_eq!(snapshot(path).unwrap().revision, before.revision + 1);
+}
+
+#[test]
+fn row_edit_preserves_other_rows_and_nested_notes_keys_in_the_export_and_digest() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let mut input = minimal();
+    input["extra"] = json!({"notes":[],"nested":{"notes":["keep"]}});
+    input["notes"] = json!([
+        {"id":"one","text":"text","createdAt":1.0,"updatedAt":1.0,"revision":2,"future":{"notes":[]}},
+        {"id":"two","text":"other","createdAt":1.0,"updatedAt":1.0,"revision":3,"future":1.23}
+    ]);
+    legacy(path, &input);
+    let mut edited = crate::notes::list(path).unwrap().notes.remove(0);
+    let db = connection(path);
+    db.execute_batch("CREATE TRIGGER no_other_edit BEFORE UPDATE ON workspace_note_rows WHEN OLD.note_id='two'
+        BEGIN SELECT RAISE(ABORT,'unrelated row changed'); END;
+        CREATE TRIGGER no_delete BEFORE DELETE ON workspace_note_rows BEGIN SELECT RAISE(ABORT,'unexpected delete'); END;").unwrap();
+    edited.text = "edited".into();
+    crate::notes::save_note(path, edited).unwrap();
+    let saved = snapshot(path).unwrap();
+    assert_eq!(saved.value["extra"], input["extra"]);
+    assert_eq!(saved.value["notes"][0]["future"], input["notes"][0]["future"]);
+    assert_eq!(saved.value["notes"][1], input["notes"][1]);
+    let bytes = fs::read(directory(path).join("workspace.json")).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), saved.value);
+    assert_eq!(saved.fingerprint, hash(&saved.value).unwrap());
+}

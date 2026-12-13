@@ -18,9 +18,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-// The knowledge extension is additive; legacy v1 workspace tables stay compatible.
-const VERSION: i64 = 1;
-const WORKSPACE_VERSION: i64 = 1;
+mod note_rows;
+pub use note_rows::export_workspace_v1;
+pub(crate) use note_rows::edit_note_locked;
+const WORKSPACE_VERSION: i64 = 3;
 pub(crate) const MAX_WORKSPACE: u64 = 32 * 1_048_576;
 const DATABASE: &str = "core.sqlite";
 const MARKER: &str = ".core-sqlite-migrated";
@@ -87,7 +88,7 @@ fn open(directory: &Path) -> Result<crate::platform_fs::GuardedConnection> {
     )?;
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
-        version <= VERSION,
+        matches!(version, 0 | 1 | WORKSPACE_VERSION),
         "База создана более новой версией «After». Обновите приложение."
     );
     // A malformed/corrupt database is never replaced with a legacy JSON file.
@@ -116,12 +117,13 @@ fn open(directory: &Path) -> Result<crate::platform_fs::GuardedConnection> {
             CREATE TABLE IF NOT EXISTS workspace_outbox_deliveries(\
                 consumer TEXT NOT NULL, event_id TEXT NOT NULL REFERENCES workspace_outbox(event_id),\
                 acknowledged_at REAL NOT NULL, PRIMARY KEY(consumer,event_id));")?;
-        transaction.pragma_update(None, "user_version", WORKSPACE_VERSION)?;
+        note_rows::create(&transaction)?;
         transaction.commit()?;
     }
-    if version == WORKSPACE_VERSION && knowledge::has_extension(&connection)? {
+    if version != 0 && knowledge::has_extension(&connection)? {
         knowledge::recover_migration(&connection, root)?;
     }
+    if version == 1 { note_rows::migrate(&mut connection, directory)?; }
     for suffix in ["", "-journal", "-wal", "-shm"] {
         let path = root.join(format!("{DATABASE}{suffix}"));
         if ordinary(&path)? {
@@ -159,6 +161,16 @@ fn validate(value: &Value) -> Result<crate::domain::workspace::NotesWorkspace> {
     Ok(data)
 }
 fn read_snapshot(connection: &Connection) -> Result<Option<WorkspaceSnapshot>> {
+    if connection.is_autocommit() {
+        let read = connection.unchecked_transaction()?;
+        let result = snapshot_in_transaction(&read)?;
+        read.commit()?;
+        return Ok(result);
+    }
+    snapshot_in_transaction(connection)
+}
+fn snapshot_in_transaction(connection: &Connection) -> Result<Option<WorkspaceSnapshot>> {
+    let version = note_rows::check_version(connection)?;
     let row: Option<(i64, String, String)> = connection
         .query_row(
             "SELECT revision,fingerprint,payload FROM workspace_state WHERE singleton=1",
@@ -171,8 +183,9 @@ fn read_snapshot(connection: &Connection) -> Result<Option<WorkspaceSnapshot>> {
             revision > 0 && payload.len() as u64 <= MAX_WORKSPACE,
             "Некорректная база заметок"
         );
-        let value: Value =
+        let mut value: Value =
             serde_json::from_str(&payload).context("Повреждены данные заметок. База сохранена.")?;
+        if version == WORKSPACE_VERSION { note_rows::hydrate(connection, &mut value, payload.len() as u64)?; }
         ensure!(
             hash(&value)? == fingerprint,
             "Не совпадает контрольная сумма заметок. База сохранена."
@@ -478,6 +491,7 @@ fn commit(
         revision <= i64::MAX as u64,
         "Слишком большая ревизия библиотеки"
     );
+    let payload = note_rows::store(transaction, previous.map(|s| &s.value), &value)?;
     let timestamp = now();
     match previous {
         Some(previous) => {
@@ -631,9 +645,8 @@ fn committed_connection(root: &Path) -> Result<Option<crate::platform_fs::Guarde
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         connection.busy_timeout(Duration::from_secs(5))?;
-        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        ensure!(version <= VERSION, "База создана более новой версией «After». Обновите приложение.");
-        if version == WORKSPACE_VERSION && knowledge::has_extension(&connection)? {
+        note_rows::check_version(&connection)?;
+        if knowledge::has_extension(&connection)? {
             knowledge::assert_migration_ready(&connection, root)?;
         }
         return Ok(Some(connection));

@@ -64,6 +64,13 @@ pub(crate) fn regular_json_limited(path: &Path, limit: u64) -> Result<Value> {
 /// A failed write preserves the previously committed JSON.
 #[cfg(unix)]
 pub fn atomic_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
+    atomic_document(path, |writer| { serde_json::to_writer_pretty(writer, value)?; Ok(()) })
+}
+
+/// The caller provides a complete JSON document. Publication and durability
+/// are identical for pre-encoded snapshots and ordinary serde values.
+#[cfg(unix)]
+pub(crate) fn atomic_document(path: &Path, encode: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<()> {
     let parent = path.parent().context("У JSON-файла нет родительской папки")?;
     private_directory(parent)?;
     let temporary = parent.join(format!(".posle-{}.tmp", Uuid::new_v4()));
@@ -73,7 +80,7 @@ pub fn atomic_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> 
         // before fsync and rename, never from BufWriter's best-effort Drop.
         {
             let mut writer = std::io::BufWriter::with_capacity(64 * 1024, &mut file);
-            serde_json::to_writer_pretty(&mut writer, value)?;
+            encode(&mut writer)?;
             writer.write_all(b"\n")?;
             writer.flush()?;
         }

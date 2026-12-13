@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, ValueEnum)]
-enum Command { CheckSpeech, Prepare, Transcribe, Diarize, Finalize, InstallLocal, InstallRuntime, Summarize, Example, Review, Check, CheckCloud, Pull, DiscoverModels, DiscoverLocal, DiscoverGguf, ImportGguf, Search, List, Import, Update, NotesList, NoteSave, NoteDelete, ContextSave, TemplateSave, TemplateDelete, NoteAttach, AttachmentRemove, AttachmentText, AttachmentPath, NotesSearch, NotesTasks, NotesBrief, ExpandNotes, CardsImport, CardsImportPreview, VoicePlan, KnowledgeRebuild, KbGraphAiGenerate }
+enum Command { ExportWorkspaceV1, CheckSpeech, Prepare, Transcribe, Diarize, Finalize, InstallLocal, InstallRuntime, Summarize, Example, Review, Check, CheckCloud, Pull, DiscoverModels, DiscoverLocal, DiscoverGguf, ImportGguf, Search, List, Import, Update, NotesList, NoteSave, NoteDelete, ContextSave, TemplateSave, TemplateDelete, NoteAttach, AttachmentRemove, AttachmentText, AttachmentPath, NotesSearch, NotesTasks, NotesBrief, ExpandNotes, CardsImport, CardsImportPreview, VoicePlan, KnowledgeRebuild, KbGraphAiGenerate }
 
 #[cfg(target_os = "linux")]
 #[derive(Parser)]
@@ -95,6 +95,8 @@ fn run(args: Args) -> Result<Value> {
     } else { None };
     let required = || directory.as_deref().context("Выберите встречу");
     match args.command {
+        Command::ExportWorkspaceV1 => posle_core::workspace_repository::export_workspace_v1(
+            &args.root, args.path.as_deref().context("Укажите новую папку для копии базы через --path")?),
         Command::Finalize => { media::finalize(&args.root, required()?)?; Ok(json!({})) }
         Command::Prepare | Command::Transcribe | Command::Diarize | Command::InstallLocal => {
             let command = match args.command { Command::Prepare=>"prepare", Command::Transcribe=>"transcribe", Command::Diarize=>"diarize", _=>"install-local" };

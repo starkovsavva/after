@@ -60,32 +60,49 @@ pub fn save_note_copy(root: &Path,note: CapturedNote,source_note_id: &str) -> Re
     ensure!(valid_id(source_note_id) && note.id != source_note_id && note.revision == 0,"Для копии нужен новый ID заметки");
     save_note_created_from(root,note,crate::creation_origin::CreationOrigin::Unknown,Some(source_note_id))
 }
+fn prepare_edit(root: &Path, old: &CapturedNote, note: &mut CapturedNote) -> Result<()> {
+    ensure!(old.revision == note.revision, CONFLICT);
+    ensure!(old.trashed_at == note.trashed_at,"Состояние Корзины изменилось. Обновите заметку.");
+    // Provenance and append history belong to the operation journal. Older
+    // editors which do not encode these fields must preserve them too.
+    note.task_origin=old.task_origin.clone(); note.history=old.history.clone();
+    note.creation_origin=old.creation_origin.clone();
+    // Plain-text edits made by older editor surfaces must not retain stale rich content.
+    if old.text != note.text && old.content_rtf == note.content_rtf { note.content_rtf.clear(); }
+    // Trashing a meeting must not make the user's independent note
+    // read-only or erase its historical timestamp/link. Validate only a
+    // newly introduced target; retaining an old ID reads no meeting files.
+    if old.meeting_id != note.meeting_id { ensure_meeting(root,note.meeting_id.as_deref())?; }
+    ensure!(old.attachments == note.attachments, "Вложения изменились. Обновите заметку перед сохранением.");
+    ensure!(old.expansion.is_some() || note.expansion.is_none(), "Дополнение ИИ сохраняется отдельной командой");
+    // Treat the client copy as a presence flag only: Swift can encode 1.0
+    // as 1. The authoritative grounded object is never replaced by note-save.
+    if note.expansion.is_some() { note.expansion=old.expansion.clone(); }
+    if old.text != note.text || old.meeting_id != note.meeting_id || old.timestamp != note.timestamp { note.expansion=None; }
+    note.created_at=old.created_at; note.revision=bumped(old.revision)?; note.updated_at=now();
+    Ok(())
+}
 fn save_note_created_from(root: &Path,mut note: CapturedNote,origin: crate::creation_origin::CreationOrigin,source_note_id: Option<&str>) -> Result<CapturedNote> {
     validate_note(&note)?;
-    let dir=directory(root)?; let _lock=lock(&dir)?; let mut data=load(&dir)?;
+    let dir=directory(root)?; let _lock=lock(&dir)?;
+    if note.revision > 0 && source_note_id.is_none() {
+        let id = note.id.clone();
+        if let Some(saved) = crate::workspace_repository::edit_note_locked(&dir, &id, |header, old| {
+            let mut edited = note.clone();
+            let count = header.folders.len();
+            crate::folders::normalize_note_folder(header, &mut edited)?;
+            // Creating a folder is a multi-entity change, use the aggregate writer.
+            if header.folders.len() != count { return Ok(None); }
+            prepare_edit(root, old, &mut edited)?;
+            Ok(Some(edited))
+        })? { return Ok(saved); }
+    }
+    let mut data=load(&dir)?;
     let origin=source_note_id.map(|source_id| data.notes.iter().find(|source|source.id==source_id)
         .and_then(|source|source.creation_origin.clone()).unwrap_or(crate::creation_origin::CreationOrigin::Unknown)).unwrap_or(origin);
     crate::folders::normalize_note_folder(&mut data,&mut note)?;
     if let Some(index)=data.notes.iter().position(|n|n.id == note.id) {
-        let old=&data.notes[index]; ensure!(old.revision == note.revision, CONFLICT);
-        ensure!(old.trashed_at == note.trashed_at,"Состояние Корзины изменилось. Обновите заметку.");
-        // Provenance and append history belong to the operation journal. Older
-        // editors which do not encode these fields must preserve them too.
-        note.task_origin=old.task_origin.clone(); note.history=old.history.clone();
-        note.creation_origin=old.creation_origin.clone();
-        // Plain-text edits made by older editor surfaces must not retain stale rich content.
-        if old.text != note.text && old.content_rtf == note.content_rtf { note.content_rtf.clear(); }
-        // Trashing a meeting must not make the user's independent note
-        // read-only or erase its historical timestamp/link. Validate only a
-        // newly introduced target; retaining an old ID reads no meeting files.
-        if old.meeting_id != note.meeting_id { ensure_meeting(root,note.meeting_id.as_deref())?; }
-        ensure!(old.attachments == note.attachments, "Вложения изменились. Обновите заметку перед сохранением.");
-        ensure!(old.expansion.is_some() || note.expansion.is_none(), "Дополнение ИИ сохраняется отдельной командой");
-        // Treat the client copy as a presence flag only: Swift can encode 1.0
-        // as 1. The authoritative grounded object is never replaced by note-save.
-        if note.expansion.is_some() { note.expansion=old.expansion.clone(); }
-        if old.text != note.text || old.meeting_id != note.meeting_id || old.timestamp != note.timestamp { note.expansion=None; }
-        note.created_at=old.created_at; note.revision=bumped(old.revision)?; note.updated_at=now();
+        prepare_edit(root, &data.notes[index], &mut note)?;
         data.notes[index]=note.clone();
     } else {
         ensure!(note.revision == 0, CONFLICT);

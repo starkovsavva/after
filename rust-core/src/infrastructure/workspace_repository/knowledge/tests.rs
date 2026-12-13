@@ -93,7 +93,7 @@ fn migration_backup_links_backlinks_replay_and_old_editor_preserve_data() {
     let old=crate::workspace_repository::snapshot(root.path()).unwrap();
     let s=snapshot(root.path(),"a");
     let connection=Connection::open(root.path().join(DATABASE)).unwrap();
-    assert_eq!(connection.pragma_query_value(None,"user_version",|row|row.get::<_,i64>(0)).unwrap(), 1);
+    assert_eq!(connection.pragma_query_value(None,"user_version",|row|row.get::<_,i64>(0)).unwrap(), WORKSPACE_VERSION);
     assert!(has_extension(&connection).unwrap());
     drop(connection);
     assert_eq!(s["workspaceRevision"],old.revision);
@@ -128,7 +128,7 @@ fn feature_off_and_active_jobs_never_migrate_or_remove_data() {
     assert!(call(root.path(),"kb-snapshot",json!({"noteID":"a"})).is_err());
     assert!(call(root.path(),"kb-meeting-backlinks",json!({"meetingID":"fixture"})).is_err());
     let core=Connection::open(root.path().join(DATABASE)).unwrap();
-    assert_eq!(core.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(),1);
+    assert_eq!(core.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(),WORKSPACE_VERSION);
     drop(core);
     setup(root.path());
     let jobs=Connection::open(root.path().join("jobs.sqlite")).unwrap();
@@ -136,7 +136,7 @@ fn feature_off_and_active_jobs_never_migrate_or_remove_data() {
     drop(jobs);
     assert!(call(root.path(),"kb-snapshot",json!({"noteID":"a"})).is_err());
     let core=Connection::open(root.path().join(DATABASE)).unwrap();
-    assert_eq!(core.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(),1);
+    assert_eq!(core.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(),WORKSPACE_VERSION);
     drop(core);
     let jobs=Connection::open(root.path().join("jobs.sqlite")).unwrap();
     jobs.execute("UPDATE jobs SET state='done'",[]).unwrap(); drop(jobs);

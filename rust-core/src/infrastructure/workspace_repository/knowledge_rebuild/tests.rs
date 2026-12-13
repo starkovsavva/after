@@ -198,7 +198,7 @@ fn prepare_preview_are_read_only_and_apply_undo_preserve_unknown_rich_fields() {
     assert_eq!(
         c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        1
+        3
     );
 }
 #[test]
@@ -339,7 +339,9 @@ fn source_edits_old_writer_delete_recreate_and_stale_draft_cas_block_apply() {
         let revision = before.revision + 1;
         let digest = hash(&value).unwrap();
         let tx = c.transaction().unwrap();
-        tx.execute("UPDATE workspace_state SET revision=?1,fingerprint=?2,payload=?3,updated_at=?4 WHERE singleton=1",params![revision as i64,digest,serde_json::to_string(&value).unwrap(),now()]).unwrap();
+        // Simulate a writer that knows the row schema but not KB decisions.
+        let header = crate::infrastructure::workspace_repository::note_rows::store(&tx,Some(&before.value), &value).unwrap();
+        tx.execute("UPDATE workspace_state SET revision=?1,fingerprint=?2,payload=?3,updated_at=?4 WHERE singleton=1",params![revision as i64,digest,header,now()]).unwrap();
         tx.execute("UPDATE workspace_entities SET workspace_revision=?1,entity_revision=?2,fingerprint=?3,deleted=?4 WHERE kind='note' AND entity_id='a'",params![revision as i64,original["revision"].as_i64().unwrap(),if deleted {String::new()}else{hash(original).unwrap()},deleted as i64]).unwrap();
         tx.execute("INSERT INTO workspace_outbox VALUES(?1,?2,'workspace.changed',?3,?4)",params![uuid(),revision as i64,now(),serde_json::to_string(&json!({"schemaVersion":1,"workspaceRevision":revision,"changes":[{"kind":"note","id":"a","change":if deleted{"delete"}else{"upsert"}}]})).unwrap()]).unwrap();
         tx.commit().unwrap();

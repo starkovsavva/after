@@ -100,11 +100,29 @@ class Core:
 import json, sqlite3, sys
 from pathlib import Path
 path, mode, draft = sys.argv[1:]
-db = sqlite3.connect(Path(path).as_uri() + '?mode=ro', uri=True)
+# The last Rust connection can remove empty WAL sidecars. Some SQLite
+# builds need to recreate them before even a read transaction can start.
+# Refuse missing databases and keep SQL changes disabled on the fixture.
+db = sqlite3.connect(Path(path).as_uri() + '?mode=rw', uri=True)
 try:
+    db.execute('PRAGMA query_only=ON')
+    db.execute('BEGIN')
     if mode == 'snapshot':
         revision, payload = db.execute('SELECT revision,payload FROM workspace_state WHERE singleton=1').fetchone()
-        result = dict(revision=revision, workspace=json.loads(payload),
+        workspace = json.loads(payload)
+        version = db.execute('PRAGMA user_version').fetchone()[0]
+        if version == 3:
+            if workspace.get('notes', []) != []:
+                raise ValueError('Expected an empty note array in the v3 header')
+            rows = db.execute('SELECT position,note_id,payload FROM workspace_note_rows ORDER BY position')
+            for expected, (position, note_id, raw) in enumerate(rows):
+                note = json.loads(raw)
+                if position != expected or note['id'] != note_id:
+                    raise ValueError('Note row order or identity mismatch')
+                workspace['notes'].append(note)
+        elif version != 1:
+            raise ValueError('Unsupported fixture workspace version')
+        result = dict(revision=revision, workspace=workspace,
                       groups=db.execute('SELECT * FROM kb_collections ORDER BY id').fetchall(),
                       links=db.execute('SELECT * FROM kb_links ORDER BY id').fetchall())
     elif mode == 'draft':

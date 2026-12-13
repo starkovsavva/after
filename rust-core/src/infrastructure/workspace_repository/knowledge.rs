@@ -17,8 +17,7 @@ const MEETING_LINKS_TABLE:&str = "CREATE TABLE IF NOT EXISTS kb_meeting_links(\
     UNIQUE(note_id,source_key))";
 const DELETE_CURSOR_KEY: &str = "knowledge_delete_cursor";
 
-/// The extension has its own internal format. SQLite user_version remains 1
-/// because no existing workspace table or its semantics are changed.
+/// The additive extension has its own format, independent of note storage.
 pub(super) fn has_extension(connection: &Connection) -> Result<bool> {
     Ok(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='kb_state')",
@@ -67,7 +66,7 @@ fn backup_path(directory: &Path, value: &Value, key: &str) -> Result<PathBuf> {
         "Некорректное имя резервной копии");
     Ok(directory.join(name))
 }
-fn sqlite_backup(source: &Connection, path: &Path) -> Result<()> {
+pub(super) fn sqlite_backup(source: &Connection, path: &Path) -> Result<()> {
     // Create the destination ourselves: SQLite must never follow an existing
     // symlink, replace another file, or publish a partial backup as complete.
     let file = crate::platform_fs::open_private(path, true)?;
@@ -89,7 +88,7 @@ fn sqlite_backup(source: &Connection, path: &Path) -> Result<()> {
     if result.is_err() { let _ = fs::remove_file(path); }
     result
 }
-fn check_backup(path: &Path, expected_revision: u64, expected_fingerprint: &str) -> Result<()> {
+pub(super) fn check_backup(path: &Path, expected_revision: u64, expected_fingerprint: &str) -> Result<()> {
     ensure!(ordinary(path)?, "Не найдена резервная копия базы знаний");
     let connection = crate::platform_fs::sqlite_connection(path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
@@ -200,7 +199,7 @@ pub(super) fn migrate(connection: &mut Connection, directory: &Path, snapshot: &
     if has_extension(connection)? {
         // Existing prerelease libraries may predate saved collections. This
         // additive table contains only user-authored decisions and leaves the
-        // released v1 workspace format and its writers unchanged.
+        // current workspace format unchanged.
         connection.execute_batch("CREATE TABLE IF NOT EXISTS kb_collections(id TEXT PRIMARY KEY,name TEXT NOT NULL,members TEXT NOT NULL,pinned INTEGER NOT NULL,hidden INTEGER NOT NULL,revision INTEGER NOT NULL,created_at REAL NOT NULL,updated_at REAL NOT NULL)")?;
         connection.execute_batch(MEETING_LINKS_TABLE)?;
         reconcile_removed(connection,snapshot.revision)?;
@@ -210,7 +209,7 @@ pub(super) fn migrate(connection: &mut Connection, directory: &Path, snapshot: &
     let jobs = lock_jobs(root)?;
     let destination = migration_dir(root)?;
     let nonce = uuid();
-    let core_name = format!("core-v1-{nonce}.sqlite");
+    let core_name = format!("core-v{WORKSPACE_VERSION}-{nonce}.sqlite");
     let core_path = destination.join(&core_name);
     sqlite_backup(connection, &core_path)?;
     check_backup(&core_path, snapshot.revision, &snapshot.fingerprint)?;
